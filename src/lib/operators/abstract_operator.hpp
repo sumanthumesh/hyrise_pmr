@@ -227,7 +227,9 @@ class AbstractOperator : public std::enable_shared_from_this<AbstractOperator>, 
 
     std::unique_ptr<AbstractOperatorPerformanceData> performance_data;
 
-    static size_t global_operator_id;
+    // Atomic: operators are also constructed during execution (e.g., deep copies of correlated subquery PQPs), and
+    // console query batches execute several queries concurrently.
+    static std::atomic<size_t> global_operator_id;
     size_t operator_id{std::numeric_limits<size_t>::max()};
 
     // When true, AbstractOperator::execute() snapshots per-resource total_allocated_bytes

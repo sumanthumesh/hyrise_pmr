@@ -48,6 +48,12 @@ SQLPipelineBuilder &SQLPipelineBuilder::with_lqp_cache(const std::shared_ptr<SQL
     return *this;
 }
 
+SQLPipelineBuilder &SQLPipelineBuilder::with_run_info(const QueryRunInfo &run_info)
+{
+    _run_info = run_info;
+    return *this;
+}
+
 SQLPipelineBuilder &SQLPipelineBuilder::disable_mvcc()
 {
     return with_mvcc(UseMvcc::No);
@@ -56,7 +62,7 @@ SQLPipelineBuilder &SQLPipelineBuilder::disable_mvcc()
 SQLPipeline SQLPipelineBuilder::create_pipeline() const
 {
     auto optimizer = _optimizer ? _optimizer : Optimizer::create_default_optimizer();
-    auto pipeline = SQLPipeline(_sql, _transaction_context, _use_mvcc, optimizer, _pqp_cache, _lqp_cache);
+    auto pipeline = SQLPipeline(_sql, _transaction_context, _use_mvcc, optimizer, _pqp_cache, _lqp_cache, _run_info);
     return pipeline;
 }
 

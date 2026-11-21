@@ -150,6 +150,14 @@ class Console : public Singleton<Console>
     // Creates the pipelines and returns whether is was successful (true) or not (false)
     bool _initialize_pipeline(const std::string &sql);
 
+    // While a query queue is open, only SQL, `script`, `setting label`, and `hsh query_queue ...` are accepted (plus
+    // `quit`/`exit`, which discard the queue). Everything else would run immediately instead of in script order.
+    bool _allowed_while_query_queue_open(const std::string &command_name, const std::string &input) const;
+
+    // Plans all queued queries, executes them concurrently, and writes batch_exec_info_<id>.json. Any failure fails the
+    // whole batch (ReturnCode::Error).
+    int _run_query_batch();
+
     // GNU readline interface to our commands
     static char **_command_completion(const char *text, const int start, const int /*end*/);
     static char *_command_generator(const char *text, int state, const std::vector<std::string> &commands);
@@ -181,6 +189,20 @@ class Console : public Singleton<Console>
     };
     bool _migration_queue_active{false};
     std::vector<QueuedMigration> _migration_queue;
+
+    // Query batches: `hsh query_queue start`, queued `script`s / SQL, `hsh query_queue end`.
+    struct QueuedQuery {
+        std::string sql;
+        // Captured when the query is queued, since they may change before the batch runs.
+        std::string label;
+        std::string script_file;
+    };
+    bool _query_queue_active{false};
+    std::vector<QueuedQuery> _query_queue;
+    // Pipelines of the most recent batch. Like _sql_pipeline, they hold references to storage segments; released by
+    // `hsh clear_pipeline` or the next batch.
+    std::vector<std::unique_ptr<SQLPipeline>> _batch_pipelines;
+    size_t _batch_counter{0};
 };
 
 } // namespace hyrise

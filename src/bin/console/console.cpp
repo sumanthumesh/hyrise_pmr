@@ -24,6 +24,7 @@
 #include <set>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #include <boost/algorithm/string/classification.hpp>
@@ -53,6 +54,7 @@
 #include "optimizer/optimizer.hpp"
 #include "pagination.hpp"
 #include "scheduler/immediate_execution_scheduler.hpp"
+#include "scheduler/job_task.hpp"
 #include "scheduler/node_queue_scheduler.hpp"
 #include "sql/sql_pipeline.hpp"
 #include "sql/sql_pipeline_builder.hpp"
@@ -75,7 +77,9 @@
 #include "types.hpp"
 #include "utils/assert.hpp"
 #include "utils/debug_util.hpp"
+#include "utils/format_duration.hpp"
 #include "utils/invalid_input_exception.hpp"
+#include "utils/segment_access_summary.hpp"
 #include "utils/load_table.hpp"
 #include "utils/meta_table_manager.hpp"
 #include "utils/print_utils.hpp"
@@ -271,9 +275,27 @@ int Console::_eval(const std::string &input)
     if (_multiline_input.empty())
     {
         // Check if a registered command was entered.
-        const auto it = _commands.find(input.substr(0, input.find_first_of(" \n;")));
+        const auto command_name = input.substr(0, input.find_first_of(" \n;"));
+        const auto it = _commands.find(command_name);
         if (it != _commands.end())
         {
+            if (_query_queue_active)
+            {
+                if (command_name == "quit" || command_name == "exit")
+                {
+                    out("Warning: query queue still open, discarding " + std::to_string(_query_queue.size()) +
+                        " queued queries\n");
+                    _query_queue.clear();
+                    _query_queue_active = false;
+                }
+                else if (!_allowed_while_query_queue_open(command_name, input))
+                {
+                    out("Error: '" + command_name +
+                        "' is not allowed while a query queue is open (allowed: SQL, script, setting label, hsh "
+                        "query_queue end)\n");
+                    return ReturnCode::Error;
+                }
+            }
             return _eval_command(it->second, input);
         }
 
@@ -351,8 +373,42 @@ bool Console::_initialize_pipeline(const std::string &sql)
     return true;
 }
 
+bool Console::_allowed_while_query_queue_open(const std::string &command_name, const std::string &input) const
+{
+    if (command_name == "script")
+    {
+        return true;
+    }
+
+    auto command = input;
+    if (!command.empty() && command.back() == ';')
+    {
+        command.pop_back();
+    }
+    const auto tokens = tokenize(command);
+
+    if (command_name == "setting")
+    {
+        return tokens.size() >= 2 && tokens[1] == "label";
+    }
+    if (command_name == "hsh")
+    {
+        // `start` is let through so that the handler can report that a queue is already open.
+        return tokens.size() >= 2 && tokens[1] == "query_queue";
+    }
+    return false;
+}
+
 int Console::_eval_sql(const std::string &sql)
 {
+    if (_query_queue_active)
+    {
+        // Label and script file are captured now: they may change before `hsh query_queue end` runs the batch.
+        _query_queue.push_back({sql, Hyrise::get().label, Hyrise::get().recently_parsed_script_file});
+        out("Queued query " + std::to_string(_query_queue.size() - 1) + "\n");
+        return ReturnCode::Ok;
+    }
+
     if (!_initialize_pipeline(sql))
     {
         return ReturnCode::Error;
@@ -2112,7 +2168,43 @@ int Console::_hshell(const std::string &args)
         // transitively holds shared_ptr<AbstractSegment> to every storage segment it touched.
         // Releasing it is necessary before re-migrating those columns.
         _sql_pipeline.reset();
+        // Pipelines of the last query batch hold the same kind of references.
+        _batch_pipelines.clear();
         out("Released last SQLPipeline\n");
+    }
+    else if (cmd == "query_queue")
+    {
+        if (arguments.size() != 2)
+        {
+            out("Usage: hsh query_queue (start|end)\n");
+            return ReturnCode::Error;
+        }
+        if (arguments[1] == "start")
+        {
+            if (_query_queue_active)
+            {
+                out("Error: a query queue is already open\n");
+                return ReturnCode::Error;
+            }
+            _query_queue.clear();
+            _query_queue_active = true;
+            out("Query queue open\n");
+        }
+        else if (arguments[1] == "end")
+        {
+            if (!_query_queue_active)
+            {
+                out("Error: no query queue is open (use hsh query_queue start)\n");
+                return ReturnCode::Error;
+            }
+            _query_queue_active = false;
+            return _run_query_batch();
+        }
+        else
+        {
+            out("Usage: hsh query_queue (start|end)\n");
+            return ReturnCode::Error;
+        }
     }
     else if (cmd == "reset_exec_pools")
     {
@@ -2141,6 +2233,296 @@ int Console::_hshell(const std::string &args)
         out("Error: Unknown hshell command\n");
         return ReturnCode::Error;
     }
+
+    return ReturnCode::Ok;
+}
+
+int Console::_run_query_batch()
+{
+    auto queries = std::move(_query_queue);
+    _query_queue.clear();
+
+    if (queries.empty())
+    {
+        out("Query queue is empty, nothing to do\n");
+        return ReturnCode::Ok;
+    }
+
+    // With the ImmediateExecutionScheduler, schedule() runs a task on the calling thread, so the queries would simply
+    // execute one after another on this thread.
+    if (!std::dynamic_pointer_cast<NodeQueueScheduler>(Hyrise::get().scheduler()))
+    {
+        out("Error: query batches require the NodeQueueScheduler (e.g., `setting workers 16`)\n");
+        return ReturnCode::Error;
+    }
+
+    // These are single-query instruments: they either measure deltas on shared pools per operator or write to global
+    // containers without synchronization while operators execute.
+    auto conflicting_settings = std::vector<std::string>{};
+    if (AbstractOperator::track_per_operator_memory)
+    {
+        conflicting_settings.emplace_back("track_per_op_mem");
+    }
+    if (OperatorsUsed::tracking_enabled)
+    {
+        conflicting_settings.emplace_back("track_op_type");
+    }
+    if (SegmentsUsed::tracking_enabled)
+    {
+        conflicting_settings.emplace_back("track_segment_type");
+    }
+    if (OperatorMemoryUsage::tracking_enabled)
+    {
+        conflicting_settings.emplace_back("track_mem");
+    }
+    if (Table::log_create_destroy)
+    {
+        conflicting_settings.emplace_back("Table::log_create_destroy");
+    }
+    if (!conflicting_settings.empty())
+    {
+        out("Error: turn off " + boost::algorithm::join(conflicting_settings, ", ") +
+            " before running a query batch\n");
+        return ReturnCode::Error;
+    }
+
+    // Release the previous batch (and its references to storage segments) before planning the next one.
+    _batch_pipelines.clear();
+
+    auto batch_info = std::make_shared<QueryBatchInfo>();
+    batch_info->batch_id = _batch_counter++;
+    const auto batch_tag = "[batch " + std::to_string(batch_info->batch_id) + "] ";
+
+    // Plan every query (parse -> LQP -> optimize -> PQP -> tasks) before any of them executes. Statement query IDs are
+    // assigned here, in queue order. Batch pipelines always auto-commit; they are meant for read-only queries.
+    auto pipelines = std::vector<std::unique_ptr<SQLPipeline>>{};
+    pipelines.reserve(queries.size());
+    for (auto query_index = size_t{0}; query_index < queries.size(); ++query_index)
+    {
+        const auto &query = queries[query_index];
+        try
+        {
+            auto builder = SQLPipelineBuilder{query.sql};
+            builder.with_run_info(QueryRunInfo{query.label, query.script_file, batch_info});
+            auto pipeline = std::make_unique<SQLPipeline>(builder.create_pipeline());
+            pipeline->get_tasks();
+            pipelines.emplace_back(std::move(pipeline));
+        }
+        catch (const std::exception &exception)
+        {
+            out(batch_tag + "Error: planning query " + std::to_string(query_index) + " (" + query.script_file +
+                ") failed: " + exception.what() + "\n");
+            out(batch_tag + "Batch cancelled, no query was executed\n");
+            return ReturnCode::Error;
+        }
+    }
+
+    // Batch-level memory baseline. reset_peak() is called here, once, instead of per query (see
+    // SQLPipelineStatement::get_result_table). Peaks are only tracked with `setting track_peak on`.
+    auto total_allocated_before = std::unordered_map<size_t, size_t>{};
+    auto allocated_before = std::unordered_map<size_t, size_t>{};
+    for (const auto &status : MemManager::get().all_pool_status())
+    {
+        total_allocated_before[status.resource_id] = status.total_allocated_bytes;
+        allocated_before[status.resource_id] = status.allocated_bytes;
+        MemManager::get().get_pool(status.resource_id)->reset_peak();
+    }
+    auto access_counters_before = std::vector<ColumnAccessSummary>{};
+    if (Hyrise::get().track_access_delta())
+    {
+        access_counters_before = collect_column_access_summary();
+    }
+
+    // One JobTask per query, as in BenchmarkRunner::_schedule_item_run. Each runs its query's pipeline on a worker; the
+    // pipeline schedules the query's operator tasks on the same scheduler, so all workers process operators of all
+    // queries interleaved.
+    auto errors = std::vector<std::string>(pipelines.size());
+    auto tasks = std::vector<std::shared_ptr<AbstractTask>>{};
+    tasks.reserve(pipelines.size());
+    for (auto query_index = size_t{0}; query_index < pipelines.size(); ++query_index)
+    {
+        auto &pipeline = *pipelines[query_index];
+        auto &error = errors[query_index];
+        tasks.emplace_back(std::make_shared<JobTask>(
+            [&pipeline, &error]()
+            {
+                // An exception escaping a task would terminate the process. Record it instead; any failure fails the
+                // batch once all queries have finished. (Exceptions thrown by operators are raised on the worker that
+                // executes the operator and still terminate the process, as in single-query mode.)
+                try
+                {
+                    const auto status = pipeline.get_result_tables().first;
+                    if (status != SQLPipelineStatus::Success)
+                    {
+                        error = "transaction was rolled back";
+                    }
+                }
+                catch (const std::exception &exception)
+                {
+                    error = exception.what();
+                }
+                catch (...)
+                {
+                    error = "unknown exception";
+                }
+            },
+            SchedulePriority::High));
+    }
+
+    // Scheduled one by one, not via schedule_and_wait_for_tasks(): that groups independent tasks into
+    // NodeQueueScheduler::NUM_GROUPS (10) sequential chains, so larger batches would not run fully concurrently. High
+    // priority makes workers pick up queued queries before operator tasks, so all queries start right away.
+    batch_info->start = std::chrono::steady_clock::now();
+    for (const auto &task : tasks)
+    {
+        task->schedule();
+    }
+    // This thread is not a worker, so it blocks until every query has finished.
+    Hyrise::get().scheduler()->wait_for_tasks(tasks);
+    const auto batch_end = std::chrono::steady_clock::now();
+    const auto batch_duration = std::chrono::duration_cast<std::chrono::nanoseconds>(batch_end - batch_info->start);
+
+    auto batch_failed = false;
+    for (auto query_index = size_t{0}; query_index < errors.size(); ++query_index)
+    {
+        if (!errors[query_index].empty())
+        {
+            out(batch_tag + "Error: query " + std::to_string(query_index) + " (" + queries[query_index].script_file +
+                ") failed: " + errors[query_index] + "\n");
+            batch_failed = true;
+        }
+    }
+    if (batch_failed)
+    {
+        out(batch_tag + "Batch failed, batch_exec_info was not written\n");
+        _batch_pipelines = std::move(pipelines);
+        return ReturnCode::Error;
+    }
+
+    // Same keys as the per-query memory_deltas in query_exec_info_<id>.json.
+    auto memory_deltas = nlohmann::json::array();
+    for (const auto &status_after : MemManager::get().all_pool_status())
+    {
+        const auto total_it = total_allocated_before.find(status_after.resource_id);
+        const auto total_before = total_it == total_allocated_before.end() ? size_t{0} : total_it->second;
+        const auto live_it = allocated_before.find(status_after.resource_id);
+        const auto live_before = live_it == allocated_before.end() ? size_t{0} : live_it->second;
+        memory_deltas.push_back({
+            {"resource_id", status_after.resource_id},
+            {"numa_node", status_after.numa_node},
+            {"total_allocated_bytes_delta",
+             static_cast<int64_t>(status_after.total_allocated_bytes) - static_cast<int64_t>(total_before)},
+            {"allocated_bytes", status_after.allocated_bytes},
+            {"peak_mem_usage",
+             static_cast<int64_t>(status_after.peak_allocated_bytes) - static_cast<int64_t>(live_before)},
+        });
+    }
+
+    const auto offset_ns = [&](const std::chrono::steady_clock::time_point time_point)
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(time_point - batch_info->start).count();
+    };
+
+    auto queries_json = nlohmann::json::array();
+    for (auto query_index = size_t{0}; query_index < pipelines.size(); ++query_index)
+    {
+        for (const auto &statement_metrics : pipelines[query_index]->metrics().statement_metrics)
+        {
+            queries_json.push_back({
+                {"queue_index", query_index},
+                {"query_id", statement_metrics->query_id ? nlohmann::json(*statement_metrics->query_id)
+                                                         : nlohmann::json(nullptr)},
+                {"label", queries[query_index].label},
+                {"script_file", queries[query_index].script_file},
+                {"duration", statement_metrics->plan_execution_duration.count()},
+                {"exec_start_offset_ns", offset_ns(statement_metrics->execution_start)},
+                {"exec_end_offset_ns", offset_ns(statement_metrics->execution_end)},
+            });
+        }
+    }
+
+    auto batch_exec_info = nlohmann::json{
+        {"batch_id", batch_info->batch_id},
+        {"query_count", queries.size()},
+        {"duration", batch_duration.count()},
+        {"memory_deltas", memory_deltas},
+        {"queries", queries_json},
+    };
+
+    if (Hyrise::get().track_access_delta())
+    {
+        auto totals_before = std::unordered_map<std::string, uint64_t>{};
+        totals_before.reserve(access_counters_before.size());
+        for (const auto &entry : access_counters_before)
+        {
+            totals_before[entry.table_name + "." + entry.column_name] = entry.total_accesses;
+        }
+
+        auto column_access_deltas = nlohmann::json::array();
+        for (const auto &entry : collect_column_access_summary())
+        {
+            const auto before_it = totals_before.find(entry.table_name + "." + entry.column_name);
+            const auto before_value = before_it == totals_before.end() ? uint64_t{0} : before_it->second;
+            column_access_deltas.push_back({
+                {"table_name", entry.table_name},
+                {"column_name", entry.column_name},
+                {"access_delta", static_cast<int64_t>(entry.total_accesses) - static_cast<int64_t>(before_value)},
+            });
+        }
+        batch_exec_info["column_access_deltas"] = column_access_deltas;
+    }
+
+    auto batch_exec_info_file =
+        std::ofstream{"batch_exec_info_" + std::to_string(batch_info->batch_id) + ".json"};
+    batch_exec_info_file << batch_exec_info.dump(2) << "\n";
+    batch_exec_info_file.close();
+
+    // Results, in queue order.
+    for (auto query_index = size_t{0}; query_index < pipelines.size(); ++query_index)
+    {
+        auto &pipeline = *pipelines[query_index];
+        const auto &tables = pipeline.get_result_tables().second;
+        auto row_count = uint64_t{0};
+        for (const auto &table : tables)
+        {
+            if (!table)
+            {
+                continue;
+            }
+            row_count += table->row_count();
+            if (Hyrise::get().print_out())
+            {
+                out(table);
+            }
+        }
+        auto execution_duration = std::chrono::nanoseconds{0};
+        for (const auto &statement_metrics : pipeline.metrics().statement_metrics)
+        {
+            execution_duration += statement_metrics->plan_execution_duration;
+        }
+        out(batch_tag + "query " + std::to_string(query_index) + " (" + queries[query_index].script_file + "): " +
+            std::to_string(row_count) + " rows, execution " + format_duration(execution_duration) + "\n");
+    }
+    out(batch_tag + std::to_string(queries.size()) + " queries finished in " + format_duration(batch_duration) + "\n");
+
+    if (_reset_pipeline_after_exec)
+    {
+        if (Hyrise::get().default_pqp_cache)
+        {
+            Hyrise::get().default_pqp_cache->clear();
+        }
+        if (Hyrise::get().default_lqp_cache)
+        {
+            Hyrise::get().default_lqp_cache->clear();
+        }
+    }
+    else
+    {
+        _batch_pipelines = std::move(pipelines);
+    }
+
+    // As after single queries: keep operator IDs small for the next visualization.
+    AbstractOperator::global_operator_id = 0;
 
     return ReturnCode::Ok;
 }
@@ -2568,6 +2950,10 @@ int Console::_unload_plugin(const std::string &input)
 int Console::_reset()
 {
     _rollback();
+
+    _query_queue.clear();
+    _query_queue_active = false;
+    _batch_pipelines.clear();
 
     Hyrise::reset();
     Hyrise::get().default_pqp_cache = std::make_shared<SQLPhysicalPlanCache>();

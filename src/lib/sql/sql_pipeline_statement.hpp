@@ -1,6 +1,8 @@
 #pragma once
 
+#include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,6 +38,33 @@ struct SQLPipelineStatementMetrics
     std::chrono::nanoseconds plan_execution_duration{};
 
     bool query_plan_cache_hit = false;
+
+    // ID of this statement's query_exec_info_<id>.json. Assigned at construction in batch mode (so IDs follow queue
+    // order), otherwise when the file is written after execution.
+    std::optional<size_t> query_id{};
+    // Bounds of plan_execution_duration, kept so the console can relate concurrently executed queries.
+    std::chrono::steady_clock::time_point execution_start{};
+    std::chrono::steady_clock::time_point execution_end{};
+};
+
+// Shared by all statements of one console query batch (`hsh query_queue start ... end`).
+struct QueryBatchInfo
+{
+    size_t batch_id{0};
+    // Set by the console right before the batch's queries are scheduled. Statements report their execution start/end
+    // relative to it.
+    std::chrono::steady_clock::time_point start{};
+};
+
+// Per-query values that single-query execution reads from Hyrise globals (label, script file) after execution. The
+// console captures them when a query is queued, so concurrently executing queries do not report each other's values.
+struct QueryRunInfo
+{
+    std::string label;
+    std::string script_file;
+    // Set for queries executed as part of a batch. In batch mode, per-query memory numbers are not measurable (all
+    // queries share the execution pools), so they are reported as -1 and measured per batch by the console instead.
+    std::shared_ptr<const QueryBatchInfo> batch;
 };
 
 enum class SQLPipelineStatus
@@ -69,7 +98,8 @@ class SQLPipelineStatement : public Noncopyable
     SQLPipelineStatement(const std::string &sql, std::shared_ptr<hsql::SQLParserResult> parsed_sql,
                          const UseMvcc use_mvcc, const std::shared_ptr<Optimizer> &optimizer,
                          const std::shared_ptr<SQLPhysicalPlanCache> &init_pqp_cache,
-                         const std::shared_ptr<SQLLogicalPlanCache> &init_lqp_cache);
+                         const std::shared_ptr<SQLLogicalPlanCache> &init_lqp_cache,
+                         std::optional<QueryRunInfo> run_info = std::nullopt);
 
     // Set the transaction context if this SQLPipelineStatement should not auto-commit.
     void set_transaction_context(const std::shared_ptr<TransactionContext> &transaction_context);
@@ -147,6 +177,9 @@ class SQLPipelineStatement : public Noncopyable
     SQLTranslationInfo _translation_info;
 
     std::shared_ptr<SQLPipelineStatementMetrics> _metrics;
+
+    // Unset: values are read from Hyrise globals after execution (single-query mode).
+    const std::optional<QueryRunInfo> _run_info;
 
     // Either a multi-statement transaction context that was passed in using set_transaction_context or an auto-commit
     // transaction context created by the SQLPipelineStatement itself. Might be changed during the execution of this

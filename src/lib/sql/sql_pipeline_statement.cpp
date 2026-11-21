@@ -51,19 +51,28 @@ namespace hyrise
 SQLPipelineStatement::SQLPipelineStatement(const std::string &sql, std::shared_ptr<hsql::SQLParserResult> parsed_sql,
                                            const UseMvcc use_mvcc, const std::shared_ptr<Optimizer> &optimizer,
                                            const std::shared_ptr<SQLPhysicalPlanCache> &init_pqp_cache,
-                                           const std::shared_ptr<SQLLogicalPlanCache> &init_lqp_cache)
+                                           const std::shared_ptr<SQLLogicalPlanCache> &init_lqp_cache,
+                                           std::optional<QueryRunInfo> run_info)
     : pqp_cache(init_pqp_cache),
       lqp_cache(init_lqp_cache),
       _sql_string(sql),
       _use_mvcc(use_mvcc),
       _optimizer(optimizer),
       _parsed_sql_statement(std::move(parsed_sql)),
-      _metrics(std::make_shared<SQLPipelineStatementMetrics>())
+      _metrics(std::make_shared<SQLPipelineStatementMetrics>()),
+      _run_info(std::move(run_info))
 {
     Assert(!_parsed_sql_statement || _parsed_sql_statement->size() == 1,
            "SQLPipelineStatement must hold exactly one SQL statement");
     DebugAssert(!_sql_string.empty(),
                 "An SQLPipelineStatement should always contain a SQL statement string for caching.");
+
+    // Batch statements are constructed on the console thread in queue order. Taking the ID here (rather than when the
+    // statement finishes) keeps query_exec_info_<id>.json numbered in queue order regardless of completion order.
+    if (_run_info && _run_info->batch)
+    {
+        _metrics->query_id = Hyrise::get().next_query_id();
+    }
 }
 
 void SQLPipelineStatement::set_transaction_context(const std::shared_ptr<TransactionContext> &transaction_context)
@@ -348,35 +357,43 @@ std::pair<SQLPipelineStatus, const std::shared_ptr<const Table> &> SQLPipelineSt
         return (size_t)0;
     };
 
-    size_t vmrss_before = f();
+    // In batch mode, several queries execute concurrently on the same pools, so per-query memory, VmRSS, and column
+    // access deltas would include the other queries' activity, and a query-scope reset_peak() would clobber the peaks
+    // of queries that are already running. All of these are skipped here and measured per batch by the console.
+    const auto batch_mode = _run_info && _run_info->batch;
+
+    size_t vmrss_before = batch_mode ? size_t{0} : f();
 
     // Snapshot per-resource counters before execution so we can compute deltas.
     // - total_allocated_before: baseline for the cumulative-churn delta.
     // - allocated_before: baseline for the peak-above-baseline delta; must be captured at the
     //   same instant reset_peak() is called, since reset_peak() seeds peak = allocated_bytes.
-    const auto pool_status_before = MemManager::get().all_pool_status();
     auto total_allocated_before = std::unordered_map<size_t, size_t>{};
     auto allocated_before = std::unordered_map<size_t, size_t>{};
-    total_allocated_before.reserve(pool_status_before.size());
-    allocated_before.reserve(pool_status_before.size());
     // Query-scope peak tracking is mutually exclusive with per-operator peak tracking: they
     // share the pool's single _peak_allocated_bytes counter, and per-op reset_peak() calls
     // would clobber the query-scope high-water mark. When track_per_operator_memory is on,
     // skip the query-scope reset AND emit peak_mem_usage as a -1 sentinel below.
     const auto query_peak_tracking = !AbstractOperator::track_per_operator_memory;
-    for (const auto &status : pool_status_before)
+    if (!batch_mode)
     {
-        total_allocated_before[status.resource_id] = status.total_allocated_bytes;
-        allocated_before[status.resource_id] = status.allocated_bytes;
-        if (query_peak_tracking)
+        const auto pool_status_before = MemManager::get().all_pool_status();
+        total_allocated_before.reserve(pool_status_before.size());
+        allocated_before.reserve(pool_status_before.size());
+        for (const auto &status : pool_status_before)
         {
-            MemManager::get().get_pool(status.resource_id)->reset_peak();
+            total_allocated_before[status.resource_id] = status.total_allocated_bytes;
+            allocated_before[status.resource_id] = status.allocated_bytes;
+            if (query_peak_tracking)
+            {
+                MemManager::get().get_pool(status.resource_id)->reset_peak();
+            }
         }
     }
 
     // If access_delta_tracking is enabled, collect the pre-execution access counters for all columns
     std::vector<hyrise::ColumnAccessSummary> pre_execution_access_counters, post_execution_access_counters;
-    if (Hyrise::get().track_access_delta()) {
+    if (Hyrise::get().track_access_delta() && !batch_mode) {
         pre_execution_access_counters = collect_column_access_summary();
     }
 
@@ -405,23 +422,40 @@ std::pair<SQLPipelineStatus, const std::shared_ptr<const Table> &> SQLPipelineSt
 
     const auto done = std::chrono::steady_clock::now();
     _metrics->plan_execution_duration = done - started;
-    
+    _metrics->execution_start = started;
+    _metrics->execution_end = done;
+
     auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(done - started);
 
     // stop_tracking_allocations();
 
-    size_t vmrss_after = f();
+    if (!batch_mode)
+    {
+        size_t vmrss_after = f();
 
-    // auto delta_memory = tracked_bytes();
-    // std::cout<< "Memory usage for this query: " << delta_memory << " bytes\n";
-    std::cout<< "VmRSS Change: " << vmrss_after - vmrss_before << " KB\n";
-    // OperatorMemoryUsage::get().reset();
+        // auto delta_memory = tracked_bytes();
+        // std::cout<< "Memory usage for this query: " << delta_memory << " bytes\n";
+        std::cout<< "VmRSS Change: " << vmrss_after - vmrss_before << " KB\n";
+        // OperatorMemoryUsage::get().reset();
+    }
 
     // Compute per-resource total_allocated_bytes delta. Resources present after but not
     // before are reported with a "before" value of 0.
     auto memory_deltas = nlohmann::json::array();
     for (const auto &status_after : MemManager::get().all_pool_status())
     {
+        if (batch_mode)
+        {
+            // Same keys as in single-query mode so existing parsers keep working; -1 marks "not measured per query".
+            memory_deltas.push_back({
+                {"resource_id", status_after.resource_id},
+                {"numa_node", status_after.numa_node},
+                {"total_allocated_bytes_delta", int64_t{-1}},
+                {"allocated_bytes", int64_t{-1}},
+                {"peak_mem_usage", int64_t{-1}},
+            });
+            continue;
+        }
         const auto tot_it = total_allocated_before.find(status_after.resource_id);
         const auto tot_before = tot_it == total_allocated_before.end() ? size_t{0} : tot_it->second;
         const auto liv_it = allocated_before.find(status_after.resource_id);
@@ -444,15 +478,25 @@ std::pair<SQLPipelineStatus, const std::shared_ptr<const Table> &> SQLPipelineSt
     }
 
     auto query_exec_info = nlohmann::json{
-        {"label", Hyrise::get().label},
-        {"script_file", Hyrise::get().recently_parsed_script_file},
+        {"label", _run_info ? _run_info->label : Hyrise::get().label},
+        {"script_file", _run_info ? _run_info->script_file : Hyrise::get().recently_parsed_script_file},
         {"sql", get_sql_string()},
         {"duration", duration.count()},
         {"memory_deltas", memory_deltas},
     };
 
+    if (batch_mode)
+    {
+        const auto &batch = *_run_info->batch;
+        query_exec_info["batch_id"] = batch.batch_id;
+        query_exec_info["exec_start_offset_ns"] =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(started - batch.start).count();
+        query_exec_info["exec_end_offset_ns"] =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(done - batch.start).count();
+    }
+
     // Per query segment access deltas
-    if (Hyrise::get().track_access_delta()) {
+    if (Hyrise::get().track_access_delta() && !batch_mode) {
         post_execution_access_counters = collect_column_access_summary();
 
         // Build a map of pre-execution totals keyed by (table_name, column_name), then diff against
@@ -544,11 +588,13 @@ std::pair<SQLPipelineStatus, const std::shared_ptr<const Table> &> SQLPipelineSt
             return PQPVisitation::VisitInputs; });
         query_exec_info["operator_memory_deltas"] = operator_memory_deltas;
     }
-    std::ofstream query_exec_info_file("query_exec_info_" + std::to_string(Hyrise::get().query_counter()) + ".json");
+    if (!_metrics->query_id)
+    {
+        _metrics->query_id = Hyrise::get().next_query_id();
+    }
+    std::ofstream query_exec_info_file("query_exec_info_" + std::to_string(*_metrics->query_id) + ".json");
     query_exec_info_file << query_exec_info.dump(2) << "\n";
     query_exec_info_file.close();
-
-    Hyrise::get().query_counter()++;
 
     // Get result table, if it was not a transaction statement
     if (!_is_transaction_statement())

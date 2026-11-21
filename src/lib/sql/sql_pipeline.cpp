@@ -33,7 +33,8 @@ namespace hyrise
 SQLPipeline::SQLPipeline(const std::string &sql, const std::shared_ptr<TransactionContext> &transaction_context,
                          const UseMvcc use_mvcc, const std::shared_ptr<Optimizer> &optimizer,
                          const std::shared_ptr<SQLPhysicalPlanCache> &init_pqp_cache,
-                         const std::shared_ptr<SQLLogicalPlanCache> &init_lqp_cache)
+                         const std::shared_ptr<SQLLogicalPlanCache> &init_lqp_cache,
+                         const std::optional<QueryRunInfo> &run_info)
     : pqp_cache(init_pqp_cache),
       lqp_cache(init_lqp_cache),
       _sql(sql),
@@ -102,8 +103,8 @@ SQLPipeline::SQLPipeline(const std::string &sql, const std::shared_ptr<Transacti
         const auto statement_string = boost::trim_copy(sql.substr(sql_string_offset, statement_string_length));
         sql_string_offset += statement_string_length;
 
-        auto pipeline_statement = std::make_shared<SQLPipelineStatement>(statement_string, std::move(parsed_statement),
-                                                                         use_mvcc, optimizer, pqp_cache, lqp_cache);
+        auto pipeline_statement = std::make_shared<SQLPipelineStatement>(
+            statement_string, std::move(parsed_statement), use_mvcc, optimizer, pqp_cache, lqp_cache, run_info);
         _sql_pipeline_statements.emplace_back(std::move(pipeline_statement));
     }
 
@@ -288,7 +289,13 @@ std::pair<SQLPipelineStatus, const std::vector<std::shared_ptr<const Table>> &> 
 
     for (auto &pipeline_statement : _sql_pipeline_statements)
     {
-        pipeline_statement->set_transaction_context(_transaction_context);
+        // Passing a nullptr context changes nothing for a statement that has none. Skipping it lets pipelines whose
+        // tasks were generated ahead of execution (console query batches) run: their statements already created their
+        // auto-commit context in get_physical_plan(), and set_transaction_context() asserts that none is set.
+        if (_transaction_context)
+        {
+            pipeline_statement->set_transaction_context(_transaction_context);
+        }
         const auto &[statement_status, table] = pipeline_statement->get_result_table();
         if (statement_status == SQLPipelineStatus::Failure)
         {

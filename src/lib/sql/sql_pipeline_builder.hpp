@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "sql/sql_plan_cache.hpp"
@@ -43,6 +44,9 @@ class SQLPipelineBuilder final
     SQLPipelineBuilder &with_transaction_context(const std::shared_ptr<TransactionContext> &transaction_context);
     SQLPipelineBuilder &with_pqp_cache(const std::shared_ptr<SQLPhysicalPlanCache> &pqp_cache);
     SQLPipelineBuilder &with_lqp_cache(const std::shared_ptr<SQLLogicalPlanCache> &lqp_cache);
+    // Label, script file and batch membership reported in query_exec_info_<id>.json. Without it, the label and script
+    // file are read from Hyrise globals after execution.
+    SQLPipelineBuilder &with_run_info(const QueryRunInfo &run_info);
 
     /**
      * Short for with_mvcc(UseMvcc::No)
@@ -59,6 +63,7 @@ class SQLPipelineBuilder final
     std::shared_ptr<Optimizer> _optimizer;
     std::shared_ptr<SQLPhysicalPlanCache> _pqp_cache;
     std::shared_ptr<SQLLogicalPlanCache> _lqp_cache;
+    std::optional<QueryRunInfo> _run_info;
 };
 
 } // namespace hyrise

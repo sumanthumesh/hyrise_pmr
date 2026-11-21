@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -171,7 +172,8 @@ class MemManager : public MemoryResource, public Singleton<MemManager>
     size_t _remote_mem_capacity_bytes{1ull*1024*1024*1024}; //1GB default remote memory capacity
 
     // Did we use the local pool for most recent allocation?
-    mutable bool _last_allocation_used_local_pool{false};
+    // Atomic: pick_runtime_exec_resource() is called concurrently by all workers.
+    mutable std::atomic<bool> _last_allocation_used_local_pool{false};
 };
 
 // make_on<T>(resource, args...) is declared in memory/make_on.hpp (included above).

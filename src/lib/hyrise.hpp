@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 
 #include "concurrency/transaction_manager.hpp"
@@ -62,7 +63,11 @@ class Hyrise : public Singleton<Hyrise>
     // result JSON.
     std::weak_ptr<BenchmarkRunner> benchmark_runner;
 
-    size_t& query_counter() {return _query_counter;}
+    // Hands out the ID used to name a query's query_exec_info_<id>.json and advances the counter. Atomic because
+    // queries of a console batch (`hsh query_queue`) finish concurrently.
+    size_t next_query_id() { return _query_counter.value.fetch_add(1); }
+    // Number of query IDs handed out so far, i.e., the ID the next query will get.
+    size_t query_counter() const { return _query_counter.value.load(); }
     bool& print_out() {return _print_out;}
     void set_access_delta_tracking(bool track_access_delta) { _track_access_delta = track_access_delta; }
     bool track_access_delta() const { return _track_access_delta; }
@@ -77,7 +82,19 @@ class Hyrise : public Singleton<Hyrise>
     // (Re-)setting the scheduler requires more than just replacing the pointer. To make sure that set_scheduler is used,
     // the scheduler is private.
     std::shared_ptr<AbstractScheduler> _scheduler;
-    size_t _query_counter{0};
+    // std::atomic is not movable, but Hyrise::reset() move-assigns a fresh Hyrise (which resets the counter to 0).
+    struct AtomicCounter
+    {
+        AtomicCounter() = default;
+        AtomicCounter(AtomicCounter &&other) noexcept : value(other.value.load()) {}
+        AtomicCounter &operator=(AtomicCounter &&other) noexcept
+        {
+            value.store(other.value.load());
+            return *this;
+        }
+        std::atomic<size_t> value{0};
+    };
+    AtomicCounter _query_counter;
     bool _print_out{true};
     bool _track_access_delta{false};
 };
