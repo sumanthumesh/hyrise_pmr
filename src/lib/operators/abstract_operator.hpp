@@ -14,6 +14,7 @@
 namespace hyrise
 {
 
+class ColumnUseTracker;
 class OperatorTask;
 class Table;
 class TransactionContext;
@@ -224,6 +225,10 @@ class AbstractOperator : public std::enable_shared_from_this<AbstractOperator>, 
 
     // LQP node with which this operator has been created. Might be uninitialized.
     std::shared_ptr<const AbstractLQPNode> lqp_node;
+
+    // Set by ColumnUseTracker::attach() when `setting track_column_use` is on; execute() reports to it. Not copied by
+    // deep_copy(), so plan-cache copies and per-row copies of correlated subqueries are not tracked.
+    std::shared_ptr<ColumnUseTracker> column_use_tracker;
 
     std::unique_ptr<AbstractOperatorPerformanceData> performance_data;
 

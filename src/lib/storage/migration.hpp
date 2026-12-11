@@ -7,6 +7,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <condition_variable>
 #include <cstdlib>
 #include <ctime>
 #include <deque>
@@ -46,7 +47,52 @@ class MigrationEngine
 {
   public:
     MigrationEngine(MemPoolManager& pool_manager) : _pool_manager{pool_manager} {}
-    // ~MigrationEngine() = default;
+    // Finishes the queued page moves and stops the background mover thread.
+    ~MigrationEngine();
+
+    /**
+     * Early release: moving a column's memory to another node in place, in the background.
+     *
+     * move_column_pages() moves the physical pages of all pools that back a migrated column to `numa_node` (see
+     * NumaMonotonicResource::move_to_node()). Addresses do not change, so segments stay valid wherever they are still
+     * referenced, e.g., by intermediate results of the running query. Afterwards, MemManager's view of the migrated
+     * bytes per node, and with it the Greedy limits, is refreshed.
+     *
+     * Moves read and change the same state as migrate_column(), run_parallel_migrations() and
+     * aggregate_migrated_status() without a lock. They are only queued while a query executes, and
+     * SQLPipelineStatement waits for them (wait_for_page_moves()) before it returns, so they never overlap with
+     * console commands such as `move2cxl` or `hsh mem_usage`.
+     */
+    enum class PageMoveStatus
+    {
+        Moved,
+        NotMigrated,   // The column has no pools (it is still in its original allocation), so it cannot be moved.
+        AlreadyThere,  // All of the column's pools already are on the target node.
+        Failed
+    };
+
+    struct PageMoveResult
+    {
+        PageMoveStatus status{PageMoveStatus::Failed};
+        size_t bytes{0};
+        // steady_clock, nanoseconds since its epoch.
+        int64_t start_ns{-1};
+        int64_t end_ns{-1};
+        // GreedyResource's limit for the local execution pool after the move (only changes with mem_strategy Greedy).
+        size_t greedy_local_limit_after{0};
+    };
+
+    PageMoveResult move_column_pages(const std::string &column_name, int numa_node);
+
+    // Queues move_column_pages() for the background mover thread, which calls `on_done` with the result.
+    void enqueue_page_move(const std::string &column_name, int numa_node,
+                           std::function<void(const PageMoveResult &)> on_done);
+
+    // Blocks until every queued page move has finished.
+    void wait_for_page_moves();
+
+    // Threads that move the pages of one pool (`setting early_release_threads`).
+    static size_t page_move_threads;
 
     void migrate_column(std::shared_ptr<Table> &table_name, const std::string &column_name, int numa_node_id);
     void delete_column_pool(const std::string &column_name);
@@ -210,8 +256,26 @@ class MigrationEngine
     static size_t migration_threads;
 
     private:
+    void _page_mover_loop();
+
     MemPoolManager& _pool_manager;
     std::unordered_map<std::string, std::deque<size_t>> _columns_to_pools_mapping;
     std::unordered_map<int, MemResourceStatus> _migrated_status;
+
+    struct PageMoveRequest
+    {
+        std::string column_name;
+        int numa_node;
+        std::function<void(const PageMoveResult &)> on_done;
+    };
+
+    // The background mover thread and its queue. The thread is started with the first request.
+    std::mutex _page_move_mutex;
+    std::condition_variable _page_move_requested;
+    std::condition_variable _page_moves_finished;
+    std::deque<PageMoveRequest> _page_move_queue;
+    bool _page_move_running{false};
+    bool _stop_page_mover{false};
+    std::thread _page_mover;
 };
 } // namespace hyrise

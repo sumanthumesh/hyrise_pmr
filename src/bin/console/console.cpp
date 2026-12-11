@@ -45,6 +45,7 @@
 #include "logical_query_plan/lqp_utils.hpp"
 #include "memory/default_memory_resource.hpp"
 #include "memory/mem_manager.hpp"
+#include "operators/column_use_tracker.hpp"
 #include "operators/export.hpp"
 #include "operators/get_table.hpp"
 #include "operators/import.hpp"
@@ -1289,6 +1290,67 @@ int Console::_change_runtime_setting(const std::string &input)
         }
         return 0;
     }
+    if (property == "track_column_use")
+    {
+        if (value == "on")
+        {
+            ColumnUseTracker::enabled = true;
+            out("Column use tracking turned on (adds \"column_use\" to query_exec_info, single queries only)\n");
+        }
+        else if (value == "off")
+        {
+            ColumnUseTracker::enabled = false;
+            // Early release depends on the tracker.
+            ColumnUseTracker::release_early = false;
+            out("Column use tracking (and early release) turned off\n");
+        }
+        else
+        {
+            out("Usage: track_column_use (on|off)\n");
+            return 1;
+        }
+        return 0;
+    }
+    if (property == "early_release")
+    {
+        if (value == "on")
+        {
+            ColumnUseTracker::enabled = true;
+            ColumnUseTracker::release_early = true;
+            out("Early release turned on: once a query no longer reads a column, its pages move from node 0 to node 1 "
+                "in the background (implies track_column_use)\n");
+        }
+        else if (value == "off")
+        {
+            ColumnUseTracker::release_early = false;
+            out("Early release turned off\n");
+        }
+        else
+        {
+            out("Usage: early_release (on|off)\n");
+            return 1;
+        }
+        return 0;
+    }
+    if (property == "early_release_threads")
+    {
+        auto threads = size_t{0};
+        try
+        {
+            threads = boost::lexical_cast<size_t>(value);
+        }
+        catch (const boost::bad_lexical_cast &)
+        {
+        }
+        if (threads == 0)
+        {
+            out("Usage: early_release_threads N (N > 0)\n");
+            return 1;
+        }
+        MigrationEngine::page_move_threads = threads;
+        out("Early release moves each pool's pages with " + std::to_string(threads) + " threads\n");
+        return 0;
+    }
     if (property == "track_segment_type")
     {
         if (value == "on")
@@ -2287,6 +2349,11 @@ int Console::_run_query_batch()
     if (AbstractOperator::track_per_operator_memory)
     {
         conflicting_settings.emplace_back("track_per_op_mem");
+    }
+    if (ColumnUseTracker::enabled)
+    {
+        // Not built for batches yet (stage 3 of the early-release experiment).
+        conflicting_settings.emplace_back("track_column_use");
     }
     if (OperatorsUsed::tracking_enabled)
     {

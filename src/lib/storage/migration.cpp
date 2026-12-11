@@ -1,5 +1,7 @@
 #include "storage/migration.hpp"
 
+#include "memory/mem_manager.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <deque>
@@ -13,6 +15,7 @@ namespace hyrise
 
 bool MigrationEngine::print_migration_stats = false;
 size_t MigrationEngine::migration_threads = 0;
+size_t MigrationEngine::page_move_threads = 4;
 
 namespace
 {
@@ -480,5 +483,119 @@ std::vector<MemResourceStatus> MigrationEngine::all_pool_status() const
 std::pair<size_t, size_t> MigrationEngine::quick_size_check() const
 {
     return std::make_pair(_migrated_status.find(0)->second.allocated_bytes, _migrated_status.find(1)->second.allocated_bytes);
+}
+
+MigrationEngine::~MigrationEngine()
+{
+    {
+        const auto lock = std::lock_guard<std::mutex>{_page_move_mutex};
+        _stop_page_mover = true;
+    }
+    _page_move_requested.notify_all();
+    if (_page_mover.joinable())
+    {
+        _page_mover.join();
+    }
+}
+
+MigrationEngine::PageMoveResult MigrationEngine::move_column_pages(const std::string &column_name, const int numa_node)
+{
+    const auto now_ns = []()
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
+
+    auto result = PageMoveResult{};
+    result.start_ns = now_ns();
+    try
+    {
+        const auto mapping = _columns_to_pools_mapping.find(column_name);
+        if (mapping == _columns_to_pools_mapping.end())
+        {
+            result.status = PageMoveStatus::NotMigrated;
+        }
+        else
+        {
+            result.status = PageMoveStatus::AlreadyThere;
+            for (const auto pool_id : mapping->second)
+            {
+                const auto pool = _pool_manager.get_pool(pool_id);
+                if (static_cast<int>(pool->numa_node()) == numa_node)
+                {
+                    continue;
+                }
+                result.bytes += pool->move_to_node(numa_node, page_move_threads);
+                result.status = PageMoveStatus::Moved;
+            }
+            if (result.status == PageMoveStatus::Moved)
+            {
+                // The column's bytes now count towards the other node. Refreshing MemManager's view also recomputes the
+                // Greedy limits, so the running query can use the freed local memory for execution data.
+                MemManager::get().update_migrated_status(aggregate_migrated_status());
+            }
+        }
+    }
+    catch (const std::exception &exception)
+    {
+        std::cerr << "Moving the pages of column " << column_name << " to node " << numa_node
+                  << " failed: " << exception.what() << "\n";
+        result.status = PageMoveStatus::Failed;
+    }
+    result.greedy_local_limit_after = MemManager::get().greedy_limits().first;
+    result.end_ns = now_ns();
+    return result;
+}
+
+void MigrationEngine::enqueue_page_move(const std::string &column_name, const int numa_node,
+                                        std::function<void(const PageMoveResult &)> on_done)
+{
+    {
+        const auto lock = std::lock_guard<std::mutex>{_page_move_mutex};
+        if (!_page_mover.joinable())
+        {
+            _page_mover = std::thread{&MigrationEngine::_page_mover_loop, this};
+        }
+        _page_move_queue.push_back({column_name, numa_node, std::move(on_done)});
+    }
+    _page_move_requested.notify_one();
+}
+
+void MigrationEngine::wait_for_page_moves()
+{
+    auto lock = std::unique_lock<std::mutex>{_page_move_mutex};
+    _page_moves_finished.wait(lock, [&]() { return _page_move_queue.empty() && !_page_move_running; });
+}
+
+void MigrationEngine::_page_mover_loop()
+{
+    auto lock = std::unique_lock<std::mutex>{_page_move_mutex};
+    while (true)
+    {
+        _page_move_requested.wait(lock, [&]() { return _stop_page_mover || !_page_move_queue.empty(); });
+        if (_page_move_queue.empty())
+        {
+            // Stop requested and nothing left to do.
+            return;
+        }
+        auto request = std::move(_page_move_queue.front());
+        _page_move_queue.pop_front();
+        _page_move_running = true;
+        lock.unlock();
+
+        const auto result = move_column_pages(request.column_name, request.numa_node);
+        if (request.on_done)
+        {
+            request.on_done(result);
+        }
+
+        lock.lock();
+        _page_move_running = false;
+        if (_page_move_queue.empty())
+        {
+            _page_moves_finished.notify_all();
+        }
+    }
 }
 } // namespace hyrise

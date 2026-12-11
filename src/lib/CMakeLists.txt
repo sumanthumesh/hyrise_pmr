@@ -204,6 +204,8 @@ set(
     operators/change_meta_table.hpp
     operators/collect_read_columns.cpp
     operators/collect_read_columns.hpp
+    operators/column_use_tracker.cpp
+    operators/column_use_tracker.hpp
     operators/delete.cpp
     operators/delete.hpp
     operators/difference.cpp

@@ -35,6 +35,11 @@ const std::string &AliasOperator::name() const
     return name;
 }
 
+const std::vector<ColumnID> &AliasOperator::column_ids() const
+{
+    return _column_ids;
+}
+
 std::string AliasOperator::description(DescriptionMode description_mode) const
 {
     const auto separator = (description_mode == DescriptionMode::SingleLine ? ' ' : '\n');

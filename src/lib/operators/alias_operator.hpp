@@ -23,6 +23,9 @@ class AliasOperator : public AbstractReadOnlyOperator
     const std::string &name() const override;
     std::string description(DescriptionMode description_mode) const override;
 
+    // Output column i is input column column_ids()[i].
+    const std::vector<ColumnID> &column_ids() const;
+
   protected:
     std::shared_ptr<AbstractOperator> _on_deep_copy(
         const std::shared_ptr<AbstractOperator> &copied_left_input,

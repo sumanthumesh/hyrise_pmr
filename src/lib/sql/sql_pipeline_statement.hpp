@@ -28,6 +28,8 @@
 namespace hyrise
 {
 
+class ColumnUseTracker;
+
 // Holds relevant information about the execution of an SQLPipelineStatement.
 struct SQLPipelineStatementMetrics
 {
@@ -180,6 +182,9 @@ class SQLPipelineStatement : public Noncopyable
 
     // Unset: values are read from Hyrise globals after execution (single-query mode).
     const std::optional<QueryRunInfo> _run_info;
+
+    // Set in get_tasks() when ColumnUseTracker::enabled, in single-query mode only.
+    std::shared_ptr<ColumnUseTracker> _column_use_tracker;
 
     // Either a multi-statement transaction context that was passed in using set_transaction_context or an auto-commit
     // transaction context created by the SQLPipelineStatement itself. Might be changed during the execution of this

@@ -16,6 +16,7 @@
 #include "expression/expression_utils.hpp"
 #include "expression/pqp_subquery_expression.hpp"
 #include "operators/collect_read_columns.hpp"
+#include "operators/column_use_tracker.hpp"
 #include "logical_query_plan/dummy_table_node.hpp"
 #include "memory/mem_manager.hpp"
 #include "operators/operator_performance_data.hpp"
@@ -311,6 +312,11 @@ void AbstractOperator::execute()
 
     _transition_to(OperatorState::ExecutedAndAvailable);
 
+    if (column_use_tracker)
+    {
+        column_use_tracker->on_operator_finished(*this);
+    }
+
     // Tell input operators that we no longer need their output.
     if (_left_input)
     {
@@ -325,6 +331,13 @@ void AbstractOperator::execute()
     for (const auto &subquery_expression : _uncorrelated_subquery_expressions)
     {
         subquery_expression->pqp->deregister_consumer();
+    }
+
+    if (column_use_tracker)
+    {
+        // Releasing our inputs may have cleared intermediate results that held the last references to a column's
+        // segments.
+        column_use_tracker->check_pins();
     }
 
     if constexpr (HYRISE_DEBUG)

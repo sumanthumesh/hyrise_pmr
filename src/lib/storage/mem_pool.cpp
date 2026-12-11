@@ -1,5 +1,6 @@
 #include "mem_pool.hpp"
 
+#include <atomic>
 #include <cassert>
 #include <iostream>
 #include <memory_resource>
@@ -159,6 +160,132 @@ void free_numa_allocation(const NumaAllocation &allocation)
     }
 }
 
+std::size_t NumaMonotonicResource::move_to_node(const int numa_node, const std::size_t thread_count)
+{
+    if (numa_node == _numa_node.load(std::memory_order_relaxed) || _size == 0)
+    {
+        return 0;
+    }
+    constexpr auto SMALL_PAGE_SIZE = std::size_t{4096};
+    constexpr auto SMALL_PAGES_PER_HUGE_PAGE = HUGE_PAGE_SIZE / SMALL_PAGE_SIZE;
+
+    // Everything below the bump pointer may hold data. Rounded up to whole huge pages (_size is a multiple of them).
+    const auto used_bytes = std::min(_size, (bump_ptr_offset() + HUGE_PAGE_SIZE - 1) & ~(HUGE_PAGE_SIZE - 1));
+
+    // 1. Bind the mapping to the new node, so that pages faulted in from now on land there, too. Without MPOL_MF_MOVE,
+    //    this only changes the policy. (With MPOL_MF_MOVE, mbind would also move the data, but a single call over a
+    //    large range stalls page faults in all other threads of the process for milliseconds.)
+    const auto node_count = static_cast<std::size_t>(numa_max_node()) + 1;
+    auto node_mask = std::vector<unsigned long>((node_count + BITS_PER_MASK_WORD - 1) / BITS_PER_MASK_WORD, 0UL);
+    node_mask[static_cast<std::size_t>(numa_node) / BITS_PER_MASK_WORD] |=
+        1UL << (static_cast<std::size_t>(numa_node) % BITS_PER_MASK_WORD);
+    if (mbind(_buffer, _size, MPOL_BIND, node_mask.data(), node_count + 1, 0) != 0)
+    {
+        std::cerr << "mbind of a pool to node " << numa_node << " failed: " << std::strerror(errno) << "\n";
+    }
+
+    // 2. Release the part of the mapping that was never handed out instead of moving it.
+    if (used_bytes < _size && madvise(_buffer + used_bytes, _size - used_bytes, MADV_DONTNEED) != 0)
+    {
+        std::cerr << "madvise(MADV_DONTNEED) of a pool's unused tail failed: " << std::strerror(errno) << "\n";
+    }
+
+    // 3. Move the used part, one address per 2 MiB block: for a huge page, that moves the whole page. A block the
+    //    kernel could not back with a huge page consists of 4 KiB pages. It is recognized by its last 4 KiB page still
+    //    being on another node, and its remaining 4 KiB pages are then moved one by one.
+    auto pages_not_moved = std::atomic<std::size_t>{0};
+    const auto move_blocks = [&](const std::size_t first_block, const std::size_t end_block)
+    {
+        constexpr auto BLOCKS_PER_CALL = std::size_t{256}; // 512 MiB per move_pages() call
+        auto pages = std::vector<void *>{};
+        auto nodes = std::vector<int>{};
+        auto status = std::vector<int>{};
+
+        const auto move = [&]()
+        {
+            nodes.assign(pages.size(), numa_node);
+            status.assign(pages.size(), 0);
+            if (move_pages(0, pages.size(), pages.data(), nodes.data(), status.data(), MPOL_MF_MOVE) < 0)
+            {
+                pages_not_moved += pages.size();
+                return;
+            }
+            for (const auto page_status : status)
+            {
+                // -ENOENT: the page was never touched. It will be faulted in on the new node if it ever is.
+                if (page_status != numa_node && page_status != -ENOENT)
+                {
+                    ++pages_not_moved;
+                }
+            }
+        };
+
+        for (auto batch_begin = first_block; batch_begin < end_block; batch_begin += BLOCKS_PER_CALL)
+        {
+            const auto batch_end = std::min(end_block, batch_begin + BLOCKS_PER_CALL);
+
+            pages.clear();
+            for (auto block = batch_begin; block < batch_end; ++block)
+            {
+                pages.push_back(_buffer + block * HUGE_PAGE_SIZE);
+            }
+            move();
+
+            // Where is each block's last 4 KiB page? (move_pages() without target nodes only reports.)
+            pages.clear();
+            for (auto block = batch_begin; block < batch_end; ++block)
+            {
+                pages.push_back(_buffer + (block + 1) * HUGE_PAGE_SIZE - SMALL_PAGE_SIZE);
+            }
+            status.assign(pages.size(), 0);
+            if (move_pages(0, pages.size(), pages.data(), nullptr, status.data(), 0) != 0)
+            {
+                continue;
+            }
+            auto small_pages = std::vector<void *>{};
+            for (auto index = std::size_t{0}; index < status.size(); ++index)
+            {
+                if (status[index] >= 0 && status[index] != numa_node)
+                {
+                    auto *block_start = _buffer + (batch_begin + index) * HUGE_PAGE_SIZE;
+                    for (auto page = std::size_t{1}; page < SMALL_PAGES_PER_HUGE_PAGE; ++page)
+                    {
+                        small_pages.push_back(block_start + page * SMALL_PAGE_SIZE);
+                    }
+                }
+            }
+            if (!small_pages.empty())
+            {
+                pages = std::move(small_pages);
+                move();
+            }
+        }
+    };
+
+    const auto block_count = used_bytes / HUGE_PAGE_SIZE;
+    const auto threads_to_use = std::max(std::size_t{1}, std::min(thread_count, block_count));
+    const auto blocks_per_thread = (block_count + threads_to_use - 1) / threads_to_use;
+    auto threads = std::vector<std::thread>{};
+    for (auto thread_index = std::size_t{1}; thread_index < threads_to_use; ++thread_index)
+    {
+        const auto first_block = std::min(block_count, thread_index * blocks_per_thread);
+        threads.emplace_back(move_blocks, first_block, std::min(block_count, first_block + blocks_per_thread));
+    }
+    move_blocks(0, std::min(block_count, blocks_per_thread));
+    for (auto &thread : threads)
+    {
+        thread.join();
+    }
+
+    _numa_node.store(numa_node, std::memory_order_relaxed);
+    if (pages_not_moved > 0)
+    {
+        std::cerr << "NumaMonotonicResource::move_to_node: " << pages_not_moved.load() << " pages could not be moved to node "
+                  << numa_node << "\n";
+    }
+    return used_bytes;
+}
+
 size_t MemPoolManager::create_pool(uint64_t size, int numa_node, bool serialize, bool prefault)
 {
     auto mem_pool_ptr = std::make_shared<NumaMonotonicResource>(size, numa_node, serialize,
@@ -228,7 +355,7 @@ void *NumaMonotonicResource::do_allocate(std::size_t bytes, std::size_t alignmen
     {
         std::cerr << "NumaMonotonicResource allocation failed: requested " << bytes << " bytes with alignment " << alignment
                   << ", but only " << (_end - _next.load(std::memory_order_relaxed))
-                  << " bytes remain in the pool of size " << _size << " on NUMA node " << _numa_node << "\n";
+                  << " bytes remain in the pool of size " << _size << " on NUMA node " << _numa_node.load(std::memory_order_relaxed) << "\n";
         std::cerr << print_backtrace() << std::endl;
         throw std::bad_alloc{};
     }

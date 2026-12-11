@@ -108,8 +108,15 @@ class NumaMonotonicResource : public std::pmr::memory_resource
 
     size_t numa_node() const
     {
-        return _numa_node;
+        return _numa_node.load(std::memory_order_relaxed);
     }
+
+    // Moves the pool's physical pages to `numa_node` without changing their addresses, so everything allocated from
+    // the pool stays valid wherever it is still referenced (unlike MigrationEngine::migrate_column(), which copies into
+    // new segments). Pages are moved with move_pages() from `thread_count` threads, which keeps the stalls of threads
+    // reading the pool or taking page faults below a millisecond. The part of the mapping that was never handed out is
+    // released instead of moved. Must not run while the pool is still being allocated from. Returns the bytes moved.
+    std::size_t move_to_node(int numa_node, std::size_t thread_count);
 
     void reset_peak();
 
@@ -130,7 +137,7 @@ class NumaMonotonicResource : public std::pmr::memory_resource
     int verify_numa_node() const
     {
         // Allocate a tiny page to test
-        void *test_ptr = numa_alloc_onnode(4096, _numa_node);
+        void *test_ptr = numa_alloc_onnode(4096, _numa_node.load(std::memory_order_relaxed));
         if (!test_ptr)
             return -1;
 
@@ -159,7 +166,7 @@ class NumaMonotonicResource : public std::pmr::memory_resource
         status.allocated_bytes = _allocated_bytes.load(std::memory_order_relaxed);
         status.peak_allocated_bytes = _peak_allocated_bytes.load(std::memory_order_relaxed);
         status.total_allocated_bytes = _total_allocated_bytes.load(std::memory_order_relaxed);
-        status.numa_node = _numa_node;
+        status.numa_node = _numa_node.load(std::memory_order_relaxed);
         status.bump_ptr_loc = bump_ptr_offset();
         return status;
     }
@@ -189,7 +196,8 @@ class NumaMonotonicResource : public std::pmr::memory_resource
 
     NumaAllocation _allocation{};
     std::size_t _size{};
-    int _numa_node{-1};
+    // Atomic because move_to_node() changes it on a background thread while others read it.
+    std::atomic<int> _numa_node{-1};
     char *_buffer{};
     std::atomic<char *> _next;          // bump pointer; only moves forward
     char *_end{};

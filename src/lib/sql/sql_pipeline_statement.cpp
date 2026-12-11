@@ -26,6 +26,7 @@
 #include "logical_query_plan/lqp_utils.hpp"
 // #include "memory/new_delete.hpp"
 #include "operators/abstract_operator.hpp"
+#include "operators/column_use_tracker.hpp"
 #include "operators/table_scan.hpp"
 #include "expression/abstract_predicate_expression.hpp"
 #include "operators/import.hpp"
@@ -282,6 +283,11 @@ const std::vector<std::shared_ptr<AbstractTask>> &SQLPipelineStatement::get_task
     {
         _precheck_ddl_operators(get_physical_plan());
         std::tie(_tasks, _root_operator_task) = OperatorTask::make_tasks_from_operator(get_physical_plan());
+        // Batches are not supported yet: the console refuses to run one while tracking is on.
+        if (ColumnUseTracker::enabled && !(_run_info && _run_info->batch))
+        {
+            _column_use_tracker = ColumnUseTracker::attach(get_physical_plan());
+        }
     }
     return _tasks;
 }
@@ -404,6 +410,11 @@ std::pair<SQLPipelineStatus, const std::shared_ptr<const Table> &> SQLPipelineSt
 
     if (has_failed())
     {
+        if (_column_use_tracker && ColumnUseTracker::release_early)
+        {
+            // Operators that finished before the failure may have queued page moves (see the wait below).
+            Hyrise::get().migration_engine->wait_for_page_moves();
+        }
         return {SQLPipelineStatus::Failure, _result_table};
     }
 
@@ -421,6 +432,21 @@ std::pair<SQLPipelineStatus, const std::shared_ptr<const Table> &> SQLPipelineSt
     }
 
     const auto done = std::chrono::steady_clock::now();
+    auto page_move_wait = std::chrono::nanoseconds{0};
+    if (_column_use_tracker)
+    {
+        // All operators have finished and released their inputs; only the result is still held.
+        _column_use_tracker->check_pins();
+        if (ColumnUseTracker::release_early)
+        {
+            // Early release moves pages in the background while the query runs. Wait for the moves that are still
+            // running, so that none overlaps with the next console command (e.g., a mapping script that migrates the
+            // same columns again). Not part of the query's duration.
+            const auto wait_start = std::chrono::steady_clock::now();
+            Hyrise::get().migration_engine->wait_for_page_moves();
+            page_move_wait = std::chrono::steady_clock::now() - wait_start;
+        }
+    }
     _metrics->plan_execution_duration = done - started;
     _metrics->execution_start = started;
     _metrics->execution_end = done;
@@ -587,6 +613,14 @@ std::pair<SQLPipelineStatus, const std::shared_ptr<const Table> &> SQLPipelineSt
             operator_memory_deltas.push_back(std::move(op_entry));
             return PQPVisitation::VisitInputs; });
         query_exec_info["operator_memory_deltas"] = operator_memory_deltas;
+    }
+    if (_column_use_tracker)
+    {
+        query_exec_info["column_use"] = _column_use_tracker->report(started, done);
+        if (ColumnUseTracker::release_early)
+        {
+            query_exec_info["column_use"]["page_move_wait_after_execution_ns"] = page_move_wait.count();
+        }
     }
     if (!_metrics->query_id)
     {
