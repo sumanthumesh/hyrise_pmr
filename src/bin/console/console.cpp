@@ -2047,11 +2047,33 @@ int Console::_hshell(const std::string &args)
         if (arguments.size() != 4 && arguments.size() != 5)
         {
             out("Usage: ");
-            out("  hsh new_mem SIZE NUM_NODE POOL_ID [serialize]\n");
+            out("  hsh new_mem SIZE NUM_NODE POOL_ID [serialize|prefault]\n");
             return ReturnCode::Error;
         }
-        bool serialize = arguments.size() == 5 ? true : false;
-        auto pool_id = MemManager::get().add_pool(boost::lexical_cast<size_t>(arguments[1]), boost::lexical_cast<int>(arguments[2]), boost::lexical_cast<size_t>(arguments[3]), serialize);
+        bool serialize = false, prefault = false;
+        if (arguments.size() == 5)
+        {
+            if(arguments[4] == "serialize")
+            {
+                serialize = true;
+            }
+            else if (arguments[4] == "prefault")
+            {
+                prefault = true;
+            }
+            else
+            {
+                out("Error: optional argument should be prefault or serialize, not " + arguments[4] + "\n");
+                return ReturnCode::Error;
+            }
+        }
+        auto start = std::chrono::steady_clock::now();
+        auto pool_id = MemManager::get().add_pool(boost::lexical_cast<size_t>(arguments[1]), boost::lexical_cast<int>(arguments[2]), boost::lexical_cast<size_t>(arguments[3]), serialize, prefault);
+        auto end = std::chrono::steady_clock::now();
+        if (prefault)
+        {
+            std::cout<<"Prefaulted pool created in "<<std::chrono::duration_cast<std::chrono::milliseconds>(end-start).count() << " ms\n";
+        }
         auto pool = MemManager::get().get_pool(pool_id);
         std::printf("%lu,0x%016" PRIxPTR ",0x%016" PRIxPTR "\n",
                     pool_id,

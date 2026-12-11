@@ -23,11 +23,11 @@ MemManager::MemManager(AllocationStrategy strategy)
     set_strategy(strategy);
 }
 
-size_t MemManager::add_pool(std::size_t size_bytes, int numa_node, size_t pool_id, bool serialize)
+size_t MemManager::add_pool(std::size_t size_bytes, int numa_node, size_t pool_id, bool serialize, bool prefault)
 {
     auto lock = std::lock_guard<std::mutex>{_pools_mutex};
 
-    auto numa_pool = std::make_shared<NumaMonotonicResource>(size_bytes, numa_node, serialize);
+    auto numa_pool = std::make_shared<NumaMonotonicResource>(size_bytes, numa_node, serialize, std::pmr::null_memory_resource(), prefault);
 
     Assertf(_pools.find(pool_id) == _pools.end(),
             "Pool ID %lu already exists. Choose a different pool ID.\n", pool_id);
