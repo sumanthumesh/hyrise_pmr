@@ -178,51 +178,89 @@ std::shared_ptr<NumaMonotonicResource> MemPoolManager::get_pool(const size_t poo
     return _pools.find(pool_id)->second;
 }
 
-void *NumaMonotonicResource::do_allocate(std::size_t bytes, std::size_t alignment)
+char *NumaMonotonicResource::_bump(std::size_t bytes, std::size_t alignment)
 {
     // Lock-free bump-pointer allocate. Standard CAS loop:
     //   1. Read current bump position.
     //   2. Compute aligned start and new bump position.
     //   3. CAS — if another thread moved the pointer in between, retry against the new value.
     char *cur = _next.load(std::memory_order_relaxed);
-    char *aligned;
-    char *new_next;
     for (;;)
     {
         const auto a = (reinterpret_cast<std::uintptr_t>(cur) + alignment - 1) & ~(alignment - 1);
-        aligned = reinterpret_cast<char *>(a);
-        new_next = aligned + bytes;
+        auto *aligned = reinterpret_cast<char *>(a);
+        auto *new_next = aligned + bytes;
         if (new_next > _end)
         {
-            std::cerr << "NumaMonotonicResource allocation failed: requested " << bytes << " bytes with alignment " << alignment
-                      << ", but only " << (_end - cur) << " bytes remain in the pool of size " << _size
-                      << " on NUMA node " << _numa_node << "\n";
-            std::cerr << print_backtrace() << std::endl;
-            throw std::bad_alloc{};
+            return nullptr;
         }
         if (_next.compare_exchange_weak(cur, new_next,
                                         std::memory_order_acq_rel,
                                         std::memory_order_relaxed))
         {
-            break;
+            return aligned;
         }
         // cur was updated by compare_exchange_weak to the current value; retry.
     }
+}
+
+void NumaMonotonicResource::_update_peak(std::size_t live)
+{
+    if (!track_peak)
+    {
+        return;
+    }
+    // Lock-free max(): load, compare, CAS, retry if stale.
+    auto prev_peak = _peak_allocated_bytes.load(std::memory_order_relaxed);
+    while (live > prev_peak &&
+           !_peak_allocated_bytes.compare_exchange_weak(prev_peak, live,
+                                                        std::memory_order_relaxed,
+                                                        std::memory_order_relaxed))
+    {
+        // prev_peak refreshed by CAS; loop continues if live still exceeds it.
+    }
+}
+
+void *NumaMonotonicResource::do_allocate(std::size_t bytes, std::size_t alignment)
+{
+    auto *aligned = _bump(bytes, alignment);
+    if (!aligned)
+    {
+        std::cerr << "NumaMonotonicResource allocation failed: requested " << bytes << " bytes with alignment " << alignment
+                  << ", but only " << (_end - _next.load(std::memory_order_relaxed))
+                  << " bytes remain in the pool of size " << _size << " on NUMA node " << _numa_node << "\n";
+        std::cerr << print_backtrace() << std::endl;
+        throw std::bad_alloc{};
+    }
     _allocated_bytes.fetch_add(bytes, std::memory_order_relaxed);
     _total_allocated_bytes.fetch_add(bytes, std::memory_order_relaxed);
-    // Update peak with a lock-free max(): load, compare, CAS, retry if stale.
-    const auto current = _allocated_bytes.load(std::memory_order_relaxed);
-    if (track_peak)
+    _update_peak(_allocated_bytes.load(std::memory_order_relaxed));
+    return aligned;
+}
+
+void *NumaMonotonicResource::try_allocate(std::size_t bytes, std::size_t alignment, std::size_t live_limit)
+{
+    // Reserve on the live counter first: the limit check and the increment are one CAS, so two threads that each see
+    // room cannot both get it. Written as `live > live_limit - bytes` to avoid overflowing `live + bytes`.
+    auto live = _allocated_bytes.load(std::memory_order_relaxed);
+    do
     {
-        auto prev_peak = _peak_allocated_bytes.load(std::memory_order_relaxed);
-        while (current > prev_peak &&
-               !_peak_allocated_bytes.compare_exchange_weak(prev_peak, current,
-                                                            std::memory_order_relaxed,
-                                                            std::memory_order_relaxed))
+        if (bytes > live_limit || live > live_limit - bytes)
         {
-            // prev_peak refreshed by CAS; loop continues if current still exceeds it.
+            return nullptr;
         }
+    } while (!_allocated_bytes.compare_exchange_weak(live, live + bytes, std::memory_order_relaxed,
+                                                     std::memory_order_relaxed));
+
+    auto *aligned = _bump(bytes, alignment);
+    if (!aligned)
+    {
+        // The budget allowed it, but the mapping is used up (freed memory is never reused). Give the reservation back.
+        _allocated_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+        return nullptr;
     }
+    _total_allocated_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    _update_peak(live + bytes);
     return aligned;
 }
 

@@ -81,6 +81,20 @@ class NumaMonotonicResource : public std::pmr::memory_resource
         return _size;
     }
 
+    // True if p points into this pool's mapping. The mapping is one contiguous range, so this identifies which pool
+    // a pointer came from (used by GreedyResource to route deallocations).
+    bool contains(const void *p) const
+    {
+        const auto address = reinterpret_cast<std::uintptr_t>(p);
+        return address >= start_address() && address < end_address();
+    }
+
+    // Allocates `bytes` only if the pool's live bytes stay within `live_limit` and the bump region has room. Returns
+    // nullptr (and changes nothing) otherwise, instead of throwing like allocate(). The live-byte reservation is a
+    // single compare-and-swap that also checks the limit, so concurrent callers can never jointly exceed it. It takes
+    // the place of the live-byte fetch_add that every allocation does anyway, so it adds no atomic operation.
+    void *try_allocate(std::size_t bytes, std::size_t alignment, std::size_t live_limit);
+
     size_t allocated_bytes() const
     {
         return _allocated_bytes.load(std::memory_order_relaxed);
@@ -168,6 +182,11 @@ class NumaMonotonicResource : public std::pmr::memory_resource
     }
 
   private:
+    // Advances the bump pointer by `bytes` (after aligning). Returns nullptr if the pool's mapping has no room left.
+    char *_bump(std::size_t bytes, std::size_t alignment);
+    // Raises the recorded peak to `live` if it is higher (only when track_peak is set).
+    void _update_peak(std::size_t live);
+
     NumaAllocation _allocation{};
     std::size_t _size{};
     int _numa_node{-1};

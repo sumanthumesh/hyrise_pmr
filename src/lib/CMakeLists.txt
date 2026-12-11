@@ -175,6 +175,8 @@ set(
     lossy_cast.hpp
     memory/default_memory_resource.cpp
     memory/default_memory_resource.hpp
+    memory/greedy_resource.cpp
+    memory/greedy_resource.hpp
     memory/mem_manager.cpp
     memory/mem_manager.hpp
     memory/new_delete.cpp

@@ -13,7 +13,8 @@ namespace hyrise
 {
 
 MemManager::MemManager(AllocationStrategy strategy)
-    : _strategy(strategy), _invalid_resource_ptr(std::make_shared<InvalidMemResource>())
+    : _strategy(strategy), _invalid_resource_ptr(std::make_shared<InvalidMemResource>()),
+      _greedy_resource(std::make_unique<GreedyResource>())
 {
     // No pools by default; user must call add_pool() to create them
     // add_pool(16ull * 1024 * 1024 * 1024, 0);  // Default pool: 16GB on NUMA node 0
@@ -124,14 +125,18 @@ void MemManager::set_strategy(AllocationStrategy strategy)
     case AllocationStrategy::Greedy:
         /**
          * In this strategy, table generation has already happened. So table generation resources are not needed.
-         * All misc allocations either goto local or remote based on greedy approach
+         * Every execution allocation goes through the GreedyResource, which places each allocation on the local pool
+         * (2) if it fits within the local capacity and on the remote pool (3) otherwise. It is also the default
+         * resource, so allocations that do not explicitly ask for an execution resource are placed the same way.
          */
         Assertf(exists(2), "Pool with ID 2 for allocating local execution data does not exist.\n");
         Assertf(exists(3), "Pool with ID 3 for allocating remote execution data does not exist.\n");
         memory_resources.TableSegmentGen = _invalid_resource_ptr.get(); // Table generation is done, should be invalid
         memory_resources.MiscGen = _invalid_resource_ptr.get();         // Table generation is done, should be invalid
-        memory_resources.MiscExecution = pick_runtime_exec_resource();                          // Use third pool for local heap allocations
-        std::pmr::set_default_resource(pick_runtime_exec_resource()); // Default to greedy execution pool for any allocation that doesn't explicitly specify
+        _greedy_resource->set_pools(get_pool(2).get(), get_pool(3).get());
+        _update_greedy_limits();
+        memory_resources.MiscExecution = _greedy_resource.get();
+        std::pmr::set_default_resource(_greedy_resource.get());
         break;
     }
 }
@@ -431,12 +436,62 @@ std::unordered_map<int, MemResourceStatus> &MemManager::aggregate_manager_status
 void MemManager::update_migrated_status(std::unordered_map<int, MemResourceStatus> &migrated_status)
 {
     _migrated_status = migrated_status;
+    _update_greedy_limits();
 }
 
 void MemManager::set_numa_node_capacities(size_t local_capacity_bytes, size_t remote_capacity_bytes)
 {
     _local_mem_capacity_bytes = local_capacity_bytes;
     _remote_mem_capacity_bytes = remote_capacity_bytes;
+    _update_greedy_limits();
+}
+
+void MemManager::_update_greedy_limits()
+{
+    if (_strategy != AllocationStrategy::Greedy)
+    {
+        // set_strategy(Greedy) computes them when Greedy is selected.
+        return;
+    }
+
+    // Bytes on each node outside the two execution pools: other MemManager pools (e.g., pool 1 holding data from
+    // table generation) and migrated columns. The execution pools' own live bytes are checked by the pools themselves
+    // on every allocation.
+    auto local_other = size_t{0};
+    auto remote_other = size_t{0};
+    {
+        auto lock = std::lock_guard<std::mutex>{_pools_mutex};
+        for (const auto &[pool_id, pool] : _pools)
+        {
+            if (pool_id == 2 || pool_id == 3)
+            {
+                continue;
+            }
+            if (pool->numa_node() == 0)
+            {
+                local_other += pool->allocated_bytes();
+            }
+            else if (pool->numa_node() == 1)
+            {
+                remote_other += pool->allocated_bytes();
+            }
+        }
+    }
+    if (const auto it = _migrated_status.find(0); it != _migrated_status.end())
+    {
+        local_other += it->second.allocated_bytes;
+    }
+    if (const auto it = _migrated_status.find(1); it != _migrated_status.end())
+    {
+        remote_other += it->second.allocated_bytes;
+    }
+
+    const auto remaining = [](const size_t capacity, const size_t used)
+    {
+        return capacity > used ? capacity - used : size_t{0};
+    };
+    _greedy_resource->set_limits(remaining(_local_mem_capacity_bytes, local_other),
+                                 remaining(_remote_mem_capacity_bytes, remote_other));
 }
 
 // Defined here so that base_segment_encoder.hpp (and the four encoder headers downstream
@@ -472,37 +527,9 @@ std::pmr::memory_resource *MemManager::pick_runtime_exec_resource() const
         return it->second.get();
     }
     case AllocationStrategy::Greedy:
-    {
-        // Per-call decision: prefer local, fall back to remote when local is full.
-        // Capacity check uses quick_size_check() which counts both manager pools and
-        // migrated columns toward each node's allocated bytes.
-        const auto usage = quick_size_check();
-        auto local_it = _pools.find(2);
-        auto remote_it = _pools.find(3);
-        Assertf(local_it != _pools.end() && remote_it != _pools.end(),
-                "Greedy strategy: pools 2 and 3 must both exist.\n");
-
-        if (usage.first < _local_mem_capacity_bytes)
-        {
-            _last_allocation_used_local_pool = true;
-            return local_it->second.get();
-        }
-        if (usage.second < _remote_mem_capacity_bytes)
-        {
-            if (_last_allocation_used_local_pool)
-            {
-                std::printf("Greedy pick_runtime_exec_resource: local pool full, falling back to remote pool\n");
-            }
-            _last_allocation_used_local_pool = false;
-            return remote_it->second.get();
-        }
-        // Both pools at capacity — hard-stop via the invalid resource so the caller surfaces
-        // the condition immediately rather than overcommitting either pool.
-        std::cerr << "Greedy pick_runtime_exec_resource: both local and remote pools at capacity\n";
-        std::cerr << "Local pool allocated: " << usage.first << " bytes, capacity: " << _local_mem_capacity_bytes << " bytes\n";
-        std::cerr << "Remote pool allocated: " << usage.second << " bytes, capacity: " << _remote_mem_capacity_bytes << " bytes\n";
-        return _invalid_resource_ptr.get();
-    }
+        // Placement is decided per allocation, with the allocation's size, by the GreedyResource. If neither pool can
+        // take an allocation, the GreedyResource reports both pools' state and throws std::bad_alloc.
+        return _greedy_resource.get();
     case AllocationStrategy::Heap:
         return &DefaultResource::get();
     case AllocationStrategy::TableGen:

@@ -1987,6 +1987,9 @@ int Console::_hshell(const std::string &args)
         std::cout << "Quick Memory Usage Overview:\n";
         auto used_capacity = MemManager::get().quick_size_check();
         std::printf("Used Capacity: %lu, %lu\n", used_capacity.first, used_capacity.second);
+        // Computed by update_migrated_status above, so they reflect the migrations done so far.
+        const auto greedy_limits = MemManager::get().greedy_limits();
+        std::printf("Greedy live-byte limits for pools 2, 3: %lu, %lu\n", greedy_limits.first, greedy_limits.second);
         std::cout<<"------------------------------------------\n";
     }
     else if (cmd == "track_mem")

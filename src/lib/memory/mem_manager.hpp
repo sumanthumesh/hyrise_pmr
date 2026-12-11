@@ -1,11 +1,11 @@
 #pragma once
 
-#include <atomic>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 
+#include "memory/greedy_resource.hpp"
 #include "memory/make_on.hpp"
 #include "storage/mem_pool.hpp"
 #include "types.hpp"
@@ -142,7 +142,8 @@ class MemManager : public MemoryResource, public Singleton<MemManager>
      * is driven by the current allocation strategy:
      *   - Local   : pool 2 (local execution pool, NUMA node 0)
      *   - Remote  : pool 3 (remote execution pool, NUMA node 1)
-     *   - Greedy  : pool 2 if local has headroom, else pool 3 (decided per call)
+     *   - Greedy  : the GreedyResource, which places every allocation individually: pool 2 if the
+     *               allocation fits in the local capacity, else pool 3 (see greedy_resource.hpp)
      *   - Heap    : the default resource (heap)
      *   - TableGen: invalid — runtime execution allocations are not expected in this strategy
      *
@@ -151,6 +152,13 @@ class MemManager : public MemoryResource, public Singleton<MemManager>
      * and similar factories).
      */
     std::pmr::memory_resource *pick_runtime_exec_resource() const;
+
+    // Live-byte limits the Greedy strategy currently enforces on pools 2 and 3 (capacity minus other data on the
+    // node). Only meaningful while the Greedy strategy is active.
+    std::pair<size_t, size_t> greedy_limits() const
+    {
+        return {_greedy_resource->local_live_limit(), _greedy_resource->remote_live_limit()};
+    }
 
   private:
     // Helper to find which pool owns a pointer
@@ -171,9 +179,14 @@ class MemManager : public MemoryResource, public Singleton<MemManager>
     size_t _local_mem_capacity_bytes{1ull*1024*1024*1024}; //1GB default local memory capacity
     size_t _remote_mem_capacity_bytes{1ull*1024*1024*1024}; //1GB default remote memory capacity
 
-    // Did we use the local pool for most recent allocation?
-    // Atomic: pick_runtime_exec_resource() is called concurrently by all workers.
-    mutable std::atomic<bool> _last_allocation_used_local_pool{false};
+    // Resource handed out under the Greedy strategy. Allocated once and never replaced, so pointers to it held by
+    // operators and containers stay valid.
+    std::unique_ptr<GreedyResource> _greedy_resource;
+
+    // Recomputes the Greedy limits: each node's capacity minus what already occupies that node outside the execution
+    // pools (other MemManager pools, migrated columns as of the last update_migrated_status). Called when the
+    // strategy, the capacities, or the migrated-column sizes change.
+    void _update_greedy_limits();
 };
 
 // make_on<T>(resource, args...) is declared in memory/make_on.hpp (included above).
