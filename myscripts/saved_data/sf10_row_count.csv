@@ -1,0 +1,9 @@
+Table,Count
+region,5
+customer,1500000
+nation,25
+lineitem,59986052
+supplier,100000
+part,2000000
+orders,15000000
+partsupp,8000000
