@@ -65,3 +65,6 @@ myscripts/saved_data/run_sf*/*.csv
 
 # Python virtual environment
 pyenv/
+
+# Sync folder
+scratch/
