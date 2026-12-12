@@ -4,8 +4,8 @@ import argparse
 import re
 
 
-HYRISE_ROOT = "/home/umeshsum/hyrise_pmr"
-TPCH_QUERIES_DIR = "/home/umeshsum/tpch_queries"
+HYRISE_ROOT = os.path.abspath("../..")
+TPCH_QUERIES_DIR = os.path.abspath(f"{HYRISE_ROOT}/../tpch_queries")
 
 migration_file_regex = re.compile(r"map_d(\d+)_f(\d+)_q(\d+)_.*migrate\.sql")
 
