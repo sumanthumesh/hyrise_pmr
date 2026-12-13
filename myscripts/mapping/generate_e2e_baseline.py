@@ -49,7 +49,7 @@ if __name__ == "__main__":
 
     for local_dram_size in local_dram_sizes_bytes:
         for query_id in tpch_query_ids:
-            final_script_text += f"setting label d{local_dram_size}_tf{0}_q{query_id}\n"
+            final_script_text += f"setting label {table_loc}_{execution_mode}_d{local_dram_size}_tf{0}_q{query_id}\n"
             final_script_text += f"hsh set_mem_capacity {local_dram_size} 1000000000000\n"
             for trial in range(num_trials):
                 final_script_text += f"hsh clear_plan_caches\n"
