@@ -15,6 +15,31 @@ def parse_hotness_file(hotness_file_path):
         hotness[deltas["column_name"]] = deltas["access_delta"]
     return hotness
 
+
+def combine_hotness(hotness_files, expected_columns):
+    """Sum per-column access counts over all queries of a batch.
+
+    Each file holds one query's counts from a single-query run. A query runs the same plan
+    inside a batch, so it reads the same rows, and the batch's accesses are the sum over its
+    queries. Files are summed as given, without deduplication: pass a file twice to count its
+    query twice. Every file must list exactly the columns of the size file.
+    """
+    combined: Dict[str, int] = {col: 0 for col in expected_columns}
+    for path in hotness_files:
+        hotness = parse_hotness_file(path)
+        if set(hotness.keys()) != expected_columns:
+            print(f"Error: hotness file {path} and the size file must have the same columns.")
+            missing_in_hotness = expected_columns - set(hotness.keys())
+            missing_in_size = set(hotness.keys()) - expected_columns
+            if missing_in_hotness:
+                print(f"Columns missing in hotness file: {missing_in_hotness}")
+            if missing_in_size:
+                print(f"Columns missing in size file: {missing_in_size}")
+            sys.exit(1)
+        for col, access in hotness.items():
+            combined[col] += access
+    return combined
+
 def parse_row_count_file(row_count_file_path):
     """CSV of `Table,Count` -> {table: rows}."""
     rows: Dict[str, int] = {}
@@ -59,7 +84,11 @@ if __name__ == "__main__":
         description="Run the column placement solver"
     )
 
-    parser.add_argument("-p","--hotness-file", required=True, help="Path to the hotness json file")
+    parser.add_argument("-p", "--hotness-file", "--hotness-files", dest="hotness_files", nargs="+", action="extend",
+                        required=True,
+                        help="Hotness json file(s), one per query. With several files (a batch), their access "
+                             "counts are summed and the placement is for running all of them. Files are not "
+                             "deduplicated: list a file twice to count its query twice.")
     parser.add_argument("-s","--size-file", required=True, help="Path to the size json file")
     parser.add_argument("-r","--row-count-file", default=None,
                         help="Path to a CSV of Table,Count. When given, each column's "
@@ -72,21 +101,9 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    #Parse the hotness and size files
-    hotness = parse_hotness_file(args.hotness_file)
+    #Parse the size file, then sum the hotness of all queries (checks every file's columns)
     col_sizes = parse_size_file(args.size_file)
-
-    #Ensure that the hotness and size files have the same columns
-    if set(hotness.keys()) != set(col_sizes.keys()):
-        print("Error: The hotness and size files must have the same columns.")
-        #Print the columns that are missing in each file
-        missing_in_hotness = set(col_sizes.keys()) - set(hotness.keys())
-        missing_in_size = set(hotness.keys()) - set(col_sizes.keys())
-        if missing_in_hotness:
-            print(f"Columns missing in hotness file: {missing_in_hotness}")
-        if missing_in_size:
-            print(f"Columns missing in size file: {missing_in_size}")
-        sys.exit(1)
+    hotness = combine_hotness(args.hotness_files, set(col_sizes.keys()))
 
     # Weight accesses by column width when row counts are available.
     if args.row_count_file:
@@ -123,6 +140,7 @@ if __name__ == "__main__":
         json.dump({
             "placement": [sorted(mem) for mem in placement],
             "total_sizes": total_sizes,
+            "hotness_files": [os.path.abspath(path) for path in args.hotness_files],
         }, f, indent=4)
 
     #Based on the mapping, need to move all columns except those in the first memory to remote memory
