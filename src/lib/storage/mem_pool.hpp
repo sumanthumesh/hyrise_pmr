@@ -135,11 +135,11 @@ class NumaMonotonicResource : public std::pmr::memory_resource
             return -1;
 
         // Fault it in
-        *(volatile char *)test_ptr = 0;
+        *static_cast<volatile char *>(test_ptr) = 0;
 
         void *pages[1] = {test_ptr};
         int status[1] = {-1};
-        int rc = move_pages(0, 1, pages, nullptr, status, 0);
+        const auto rc = move_pages(0, 1, pages, nullptr, status, 0);
 
         numa_free(test_ptr, 4096);
 
