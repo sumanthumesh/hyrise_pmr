@@ -2,12 +2,103 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <new>
 #include <numa.h>
 #include <stdexcept>
+#include <string>
+#include <unordered_map>
 
 #include "memory/default_memory_resource.hpp"
 #include "memory/runtime_exec_resource.hpp"
 #include "memory/table_segment_gen_resource.hpp"
+
+namespace
+{
+
+// Process-variability experiment (HANDOFF §21): each execution allocation updates atomics inside the pool object,
+// and which cache lines those land on depends on the object's address mod 64. These helpers report that offset and,
+// for testing, let a run choose it.
+
+constexpr std::size_t CACHE_LINE_BYTES = 64;
+
+std::size_t cache_line_offset(const void *pointer)
+{
+    return reinterpret_cast<std::uintptr_t>(pointer) % CACHE_LINE_BYTES;
+}
+
+// Parses HYRISE_POOL_OBJECT_OFFSET, e.g. "2:16,3:0": pool id -> requested offset of the pool object within its
+// cache line. Unset or empty means no pool is placed explicitly.
+std::unordered_map<std::size_t, std::size_t> requested_pool_object_offsets()
+{
+    auto offsets = std::unordered_map<std::size_t, std::size_t>{};
+    const auto *value = std::getenv("HYRISE_POOL_OBJECT_OFFSET");
+    if (!value || !*value)
+    {
+        return offsets;
+    }
+
+    const auto text = std::string{value};
+    auto start = std::size_t{0};
+    while (start <= text.size())
+    {
+        const auto end = std::min(text.find(',', start), text.size());
+        const auto entry = text.substr(start, end - start);
+        const auto colon = entry.find(':');
+        auto pool_id = std::size_t{0};
+        auto offset = std::size_t{0};
+        auto parsed = colon != std::string::npos && colon > 0 && colon + 1 < entry.size() &&
+                      entry.find_first_not_of("0123456789:") == std::string::npos &&
+                      entry.find(':', colon + 1) == std::string::npos;
+        if (parsed)
+        {
+            pool_id = std::stoul(entry.substr(0, colon));
+            offset = std::stoul(entry.substr(colon + 1));
+        }
+        Assertf(parsed && offset < CACHE_LINE_BYTES && offset % 16 == 0 && !offsets.contains(pool_id),
+                "HYRISE_POOL_OBJECT_OFFSET='%s': expected POOL_ID:OFFSET[,POOL_ID:OFFSET...] with distinct pool ids "
+                "and OFFSET one of 0, 16, 32, 48; bad entry '%s'\n",
+                value, entry.c_str());
+        offsets[pool_id] = offset;
+        start = end + 1;
+    }
+    return offsets;
+}
+
+// Builds a pool object at `offset` bytes into a block of whole cache lines that holds nothing else, so the offset is
+// the only thing that differs from run to run.
+std::shared_ptr<NumaMonotonicResource> make_pool_at_offset(std::size_t offset, std::size_t size_bytes, int numa_node,
+                                                           bool serialize, bool prefault)
+{
+    constexpr auto BLOCK_BYTES = 3 * CACHE_LINE_BYTES;
+    static_assert(48 + sizeof(NumaMonotonicResource) <= BLOCK_BYTES, "pool object does not fit the padded block");
+    static_assert(alignof(NumaMonotonicResource) <= 16, "offsets in steps of 16 would misalign the pool object");
+
+    auto *block = std::aligned_alloc(CACHE_LINE_BYTES, BLOCK_BYTES);
+    if (!block)
+    {
+        throw std::bad_alloc{};
+    }
+    NumaMonotonicResource *object = nullptr;
+    try
+    {
+        object = new (static_cast<char *>(block) + offset)
+            NumaMonotonicResource(size_bytes, numa_node, serialize, std::pmr::null_memory_resource(), prefault);
+    }
+    catch (...)
+    {
+        std::free(block);
+        throw;
+    }
+    return std::shared_ptr<NumaMonotonicResource>(object, [block](NumaMonotonicResource *pool) {
+        pool->~NumaMonotonicResource();
+        std::free(block);
+    });
+}
+
+} // namespace
 
 namespace hyrise
 {
@@ -16,6 +107,9 @@ MemManager::MemManager(AllocationStrategy strategy)
     : _strategy(strategy), _invalid_resource_ptr(std::make_shared<InvalidMemResource>()),
       _greedy_resource(std::make_unique<GreedyResource>())
 {
+    std::printf("greedy resource: object %p, cache-line offset %zu\n", static_cast<void *>(_greedy_resource.get()),
+                cache_line_offset(_greedy_resource.get()));
+    std::fflush(stdout);
     // No pools by default; user must call add_pool() to create them
     // add_pool(16ull * 1024 * 1024 * 1024, 0);  // Default pool: 16GB on NUMA node 0
     // add_pool(16ull * 1024 * 1024 * 1024, 0);  // Default pool: 16GB on NUMA node 0
@@ -27,10 +121,20 @@ size_t MemManager::add_pool(std::size_t size_bytes, int numa_node, size_t pool_i
 {
     auto lock = std::lock_guard<std::mutex>{_pools_mutex};
 
-    auto numa_pool = std::make_shared<NumaMonotonicResource>(size_bytes, numa_node, serialize, std::pmr::null_memory_resource(), prefault);
-
     Assertf(_pools.find(pool_id) == _pools.end(),
             "Pool ID %lu already exists. Choose a different pool ID.\n", pool_id);
+
+    // Without HYRISE_POOL_OBJECT_OFFSET this is the usual make_shared, so the allocator decides the object's address.
+    const auto requested_offsets = requested_pool_object_offsets();
+    const auto requested = requested_offsets.find(pool_id);
+    const auto forced = requested != requested_offsets.end();
+    auto numa_pool = forced ? make_pool_at_offset(requested->second, size_bytes, numa_node, serialize, prefault)
+                            : std::make_shared<NumaMonotonicResource>(size_bytes, numa_node, serialize,
+                                                                      std::pmr::null_memory_resource(), prefault);
+
+    std::printf("pool %zu node %d: object %p, cache-line offset %zu%s\n", pool_id, numa_node,
+                static_cast<void *>(numa_pool.get()), cache_line_offset(numa_pool.get()), forced ? " (forced)" : "");
+    std::fflush(stdout);
 
     _pools[pool_id] = numa_pool;
     _pool_numa_nodes[pool_id] = numa_node;
