@@ -7,15 +7,24 @@ import re
 HYRISE_ROOT = os.path.abspath("../..")
 TPCH_QUERIES_DIR = os.path.abspath(f"{HYRISE_ROOT}/../tpch_queries")
 
-migration_file_regex = re.compile(r"map_d(\d+)_f(\d+)_q(\d+)_.*migrate\.sql")
+# map_d{DAM_size}_f{table_fraction}_q{id}[q{id}...]_migrate.sql, e.g. map_d536870912_f10_q8q12q16_migrate.sql.
+# One query id = a single-query mapping; several = a mapping for that batch.
+migration_file_regex = re.compile(r"map_d(\d+)_f(\d+)_((?:q\d+)+)_.*migrate\.sql")
+
+
+def reset_commands():
+    return "hsh clear_plan_caches\nhsh clear_pipeline\nhsh reset_exec_pools\n"
+
 
 if __name__ == "__main__":
 
     parser = argparse.ArgumentParser("Given a list of mapping/migration sql scripts, generate a single sql script to run all of them with a single generate_tpch command")
-    parser.add_argument("migration_scripts", nargs="+", help="List of migration sql scripts to combine")
+    parser.add_argument("migration_scripts", nargs="+", help="List of migration sql scripts to combine. A script made for a batch (several q ids in its name) runs those queries concurrently as one batch.")
+    parser.add_argument("-H","--hotness-source", choices=["acctr", "pqp", "lqp"], required=True, help="Source of hotness data")
     parser.add_argument("-s","--scaling-factor", type=int, required=True, help="Scaling factor for the generate_tpch command")
-    parser.add_argument("-n","--num-trials", required=True, help="Number of times to run each query (for averaging)")
+    parser.add_argument("-n","--num-trials", required=True, help="Number of times to run each query or batch (for averaging)")
     parser.add_argument("-o","--output-file", required=True, help="Path to the output sql file")
+    parser.add_argument("--track-peak", action="store_true", help="Record peak pool usage (setting track_peak on), e.g. for batch peaks in batch_exec_info_<id>.json")
 
     args = parser.parse_args()
 
@@ -38,29 +47,39 @@ if __name__ == "__main__":
         f"setting workers 8\n"
         f"setting mem_strategy Greedy\n"
     )
+    if args.track_peak:
+        final_script_text += "setting track_peak on\n"
 
     for migration_script in input_files:
         filename = os.path.basename(migration_script)
         match = migration_file_regex.match(filename)
         if not match:
-            print(f"Error: Migration script filename '{filename}' does not match expected pattern 'map_d{{DAM_size}}_f{{table_fraction}}_q{{query_id}}_.*migrate.sql'")
+            print(f"Error: Migration script filename '{filename}' does not match expected pattern 'map_d{{DAM_size}}_f{{table_fraction}}_q{{query_id}}[q{{query_id}}...]_.*migrate.sql'")
             sys.exit(1)
-        match_dam_size, match_table_fraction, match_query_id = match.groups()
+        match_dam_size, match_table_fraction, match_batch_tag = match.groups()
+        query_ids = re.findall(r"q(\d+)", match_batch_tag)
         dam_size = int(match_dam_size)
         table_fraction = float(match_table_fraction)
-        final_script_text += f"setting label d{match_dam_size}_tf{int(dam_size*table_fraction/100)}_q{match_query_id}\n"
+        # Single query: acctr_greedy_d.._tf.._q9 (as before). Batch: acctr_greedy_d.._tf.._q1q3q9 here, and each
+        # query in the batch gets this label plus its own id, e.g. acctr_greedy_d.._tf.._q1q3q9_q3.
+        label = f"{args.hotness_source}_greedy_d{match_dam_size}_tf{int(dam_size*table_fraction/100)}_{match_batch_tag}"
+        final_script_text += f"setting label {label}\n"
         final_script_text += f"hsh set_mem_capacity {dam_size} 1000000000000\n"
         final_script_text += f"script {migration_script}\n"
         final_script_text += f"hsh mem_usage\n"
         for trial in range(num_trials):
-            final_script_text += f"hsh clear_plan_caches\n"
-            final_script_text += f"hsh clear_pipeline\n"
-            final_script_text += f"hsh reset_exec_pools\n"
-            final_script_text += f"script {TPCH_QUERIES_DIR}/{match_query_id}.sql\n"
+            final_script_text += reset_commands()
+            if len(query_ids) == 1:
+                final_script_text += f"script {TPCH_QUERIES_DIR}/{query_ids[0]}.sql\n"
+            else:
+                # Queue the batch; its queries run concurrently when the queue is closed (HANDOFF section 14).
+                final_script_text += "hsh query_queue start\n"
+                for query_id in query_ids:
+                    final_script_text += f"setting label {label}_q{query_id}\n"
+                    final_script_text += f"script {TPCH_QUERIES_DIR}/{query_id}.sql\n"
+                final_script_text += "hsh query_queue end\n"
             final_script_text += f"hsh mem_usage\n"
-        final_script_text += f"hsh clear_plan_caches\n"
-        final_script_text += f"hsh clear_pipeline\n"
-        final_script_text += f"hsh reset_exec_pools\n"
+        final_script_text += reset_commands()
     final_script_text += "hsh mem_usage\n"
     final_script_text += "quit\n"
 
