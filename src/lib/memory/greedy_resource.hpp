@@ -24,8 +24,11 @@ namespace hyrise
  *
  * The pools are referenced, not owned: as with the default resource before, pools 2 and 3 must not be deleted while
  * the Greedy strategy is active.
+ *
+ * alignas(64): every allocation and deallocation reads its fields, so it gets a cache line to itself instead
+ * of sharing lines with whatever the allocator puts next to it (HANDOFF §21).
  */
-class GreedyResource : public std::pmr::memory_resource
+class alignas(64) GreedyResource : public std::pmr::memory_resource
 {
   public:
     void set_pools(NumaMonotonicResource *local_pool, NumaMonotonicResource *remote_pool);
@@ -52,5 +55,8 @@ class GreedyResource : public std::pmr::memory_resource
     std::atomic<std::size_t> _local_live_limit{0};
     std::atomic<std::size_t> _remote_live_limit{0};
 };
+
+static_assert(alignof(GreedyResource) == 64, "GreedyResource must start on a cache line");
+static_assert(sizeof(GreedyResource) == 64, "GreedyResource must fit in one cache line");
 
 } // namespace hyrise

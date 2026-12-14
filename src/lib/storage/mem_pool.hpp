@@ -38,7 +38,12 @@ void free_numa_allocation(const NumaAllocation &allocation);
 //
 // The `_serialize` constructor flag is retained for API compatibility but is now a
 // no-op label — all access is thread-safe by construction.
-class NumaMonotonicResource : public std::pmr::memory_resource
+//
+// Layout: alignas(64) so that every object starts on a cache line, wherever the allocator puts it. Line 0 holds the
+// vtable pointer and the fields that only the constructor writes; line 1 holds the four atomics the workers update.
+// Without this, the object's address mod 64 decided whether the atomics took one or two lines and whether the vtable
+// pointer shared a line with them, which changed Q14 by up to 35% from one process to the next (HANDOFF §21).
+class alignas(64) NumaMonotonicResource : public std::pmr::memory_resource
 {
   public:
     NumaMonotonicResource(std::size_t size_bytes, int numa_node, bool serialize = false,
@@ -49,10 +54,10 @@ class NumaMonotonicResource : public std::pmr::memory_resource
           // pointer rather than wasting the tail.
           _size(_allocation.size),
           _numa_node(numa_node),
+          _serialize(serialize),
           _buffer(static_cast<char *>(_allocation.ptr)),
-          _next(_buffer),
           _end(_buffer + _size),
-          _serialize(serialize)
+          _next(_buffer)
     {
     }
 
@@ -187,22 +192,29 @@ class NumaMonotonicResource : public std::pmr::memory_resource
     // Raises the recorded peak to `live` if it is higher (only when track_peak is set).
     void _update_peak(std::size_t live);
 
+    // Cache line 0, together with the vtable pointer: written only by the constructor, read on every allocation
+    // (_end), on every Greedy deallocation (_buffer, _end) and on every virtual call (the vtable pointer).
     NumaAllocation _allocation{};
     std::size_t _size{};
     int _numa_node{-1};
-    char *_buffer{};
-    std::atomic<char *> _next;          // bump pointer; only moves forward
-    char *_end{};
-
-    std::atomic<size_t> _allocated_bytes{0};      // alloc minus dealloc — "live" bytes
-    std::atomic<size_t> _peak_allocated_bytes{0}; // max value of _allocated_bytes since last reset_peak
-    std::atomic<size_t> _total_allocated_bytes{0}; // cumulative alloc only — "ever allocated" bytes
-
     // Retained only so status() can label the pool with "_serialized" if you want to
     // mark it that way externally. No longer used for synchronization — the resource
     // is lock-free and always safe for concurrent allocate.
     bool _serialize{false};
+    char *_buffer{};
+    char *_end{};
+
+    // Cache line 1: everything the workers write. Keeping all four on one line is deliberate: one shared line was
+    // faster than two in the HANDOFF §21 experiments. Only reset() writes them outside allocate/deallocate.
+    alignas(64) std::atomic<char *> _next; // bump pointer; only moves forward
+    std::atomic<size_t> _allocated_bytes{0};      // alloc minus dealloc — "live" bytes
+    std::atomic<size_t> _peak_allocated_bytes{0}; // max value of _allocated_bytes since last reset_peak
+    std::atomic<size_t> _total_allocated_bytes{0}; // cumulative alloc only — "ever allocated" bytes
 };
+
+// A field added to line 0 that does not fit pushes the atomics to the next line, and this fails.
+static_assert(alignof(NumaMonotonicResource) == 64, "NumaMonotonicResource must start on a cache line");
+static_assert(sizeof(NumaMonotonicResource) == 128, "NumaMonotonicResource must be exactly two cache lines");
 
 namespace hyrise
 {
