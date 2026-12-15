@@ -14,6 +14,10 @@ namespace hyrise
 
 bool MigrationEngine::print_migration_stats = false;
 size_t MigrationEngine::migration_threads = 0;
+MigrationEngine::MigrationMethod MigrationEngine::migration_method = MigrationEngine::MigrationMethod::Copy;
+// The standalone benchmark of HANDOFF §18.3 (node 0 -> 1, dev machine) reached ~13 GB/s with 8 threads, the most it
+// tried.
+size_t MigrationEngine::page_move_threads = 8;
 
 namespace
 {
@@ -295,7 +299,7 @@ void MigrationEngine::migrate_column(std::shared_ptr<Table> &table_name, const s
     if (print_migration_stats)
     {
         double bandwidth = (static_cast<double>(column_size) / (1ULL << 30)) / (static_cast<double>(duration) / 1000000000.0);
-        std::printf("##Migration: column %s of size %luB to NUMA node %d in %ld ns (Bandwidth: %.2f GB/s)\n", column_name.c_str(), column_size, numa_node_id, duration, bandwidth);
+        std::printf("##Migration: column %s of size %luB to NUMA node %d in %ld ns (Bandwidth: %.2f GB/s), method copy\n", column_name.c_str(), column_size, numa_node_id, duration, bandwidth);
     }
 
 }
@@ -477,7 +481,7 @@ void MigrationEngine::run_parallel_migrations(const std::vector<MigrationRequest
             wall_end - wall_start).count();
         const double bw = (static_cast<double>(total_bytes) / static_cast<double>(1ULL << 30))
                           / (static_cast<double>(duration_ns) / 1e9);
-        std::printf("##ParallelMigration(%s): %zu columns, %zu bytes in %ld ns (%.2f GB/s aggregate)",
+        std::printf("##ParallelMigration(%s): %zu columns, %zu bytes in %ld ns (%.2f GB/s aggregate), method copy",
                     label.c_str(), col_infos.size(), total_bytes, duration_ns, bw);
         if (!failed_tasks.empty()) {
             std::printf(", %zu segments of %zu columns did not fit and were moved into further pools",
@@ -485,6 +489,198 @@ void MigrationEngine::run_parallel_migrations(const std::vector<MigrationRequest
         }
         std::printf("\n");
     }
+}
+
+const char *MigrationEngine::migration_method_name(const MigrationMethod method)
+{
+    return method == MigrationMethod::Copy ? "copy" : "move";
+}
+
+std::optional<std::string> MigrationEngine::_page_move_error(const std::shared_ptr<Table> &table,
+                                                             const std::string &column_name) const
+{
+    const auto column_names = table->column_names();
+    if (std::find(column_names.begin(), column_names.end(), column_name) == column_names.end())
+    {
+        return "the table has no column " + column_name;
+    }
+    const auto mapping = _columns_to_pools_mapping.find(column_name);
+    if (mapping == _columns_to_pools_mapping.end() || mapping->second.empty())
+    {
+        return "column " + column_name + " is not in pools (still on the heap); place it with method copy first";
+    }
+    return std::nullopt;
+}
+
+void MigrationEngine::_report_small_pages_after_move(
+    const std::string &column_name, const int numa_node_id,
+    const std::vector<std::shared_ptr<NumaMonotonicResource>> &pools) const
+{
+    auto used = std::size_t{0};
+    auto on_huge_pages = std::size_t{0};
+    for (const auto &pool : pools)
+    {
+        const auto huge = pool->used_bytes_on_huge_pages();
+        if (!huge)
+        {
+            continue; // a pool on 4 KiB pages, or no PAGEMAP_SCAN
+        }
+        used += pool->used_bytes();
+        on_huge_pages += *huge;
+    }
+    if (on_huge_pages < used)
+    {
+        std::fprintf(stderr,
+                     "Warning: column %s: %.1f of %.1f MiB of its huge-page pools are on 4 KiB pages after the move "
+                     "to node %d\n",
+                     column_name.c_str(), static_cast<double>(used - on_huge_pages) / (1 << 20),
+                     static_cast<double>(used) / (1 << 20), numa_node_id);
+    }
+}
+
+bool MigrationEngine::move_column(const std::shared_ptr<Table> &table, const std::string &column_name,
+                                  const int numa_node_id)
+{
+    if (const auto error = _page_move_error(table, column_name))
+    {
+        std::fprintf(stderr, "move2cxl (method move): %s\n", error->c_str());
+        return false;
+    }
+
+    auto pools = std::vector<std::shared_ptr<NumaMonotonicResource>>{};
+    auto moves = std::vector<std::pair<NumaMonotonicResource *, int>>{};
+    auto column_bytes = size_t{0};
+    auto already_there = true;
+    for (const auto pool_id : _columns_to_pools_mapping.at(column_name))
+    {
+        auto pool = _pool_manager.get_pool(pool_id);
+        already_there &= static_cast<int>(pool->numa_node()) == numa_node_id;
+        column_bytes += pool->allocated_bytes();
+        moves.emplace_back(pool.get(), numa_node_id);
+        pools.push_back(std::move(pool));
+    }
+    if (already_there)
+    {
+        std::cout << "Skipped migration of column " << column_name << " to NUMA node " << numa_node_id << "\n";
+        return true;
+    }
+
+    const auto start_time = std::chrono::high_resolution_clock::now();
+    const auto result = NumaMonotonicResource::move_pages_to_nodes(moves, page_move_threads);
+    const auto end_time = std::chrono::high_resolution_clock::now();
+
+    if (print_migration_stats)
+    {
+        const auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(end_time - start_time).count();
+        const auto bandwidth = duration > 0 ? (static_cast<double>(column_bytes) / (1ULL << 30)) /
+                                                  (static_cast<double>(duration) / 1e9)
+                                            : 0.0;
+        // Same format as the copy, so that the same scripts parse both. The size is the column's bytes in its pools
+        // (as `hsh col_sizes` reports them); the copy reports memory_usage(), which agrees within 0.1 % for columns
+        // over 50 MiB.
+        std::printf("##Migration: column %s of size %luB to NUMA node %d in %ld ns (Bandwidth: %.2f GB/s), method move\n",
+                    column_name.c_str(), column_bytes, numa_node_id, duration, bandwidth);
+    }
+    _report_small_pages_after_move(column_name, numa_node_id, pools);
+    if (result.pages_not_moved > 0)
+    {
+        std::fprintf(stderr, "move2cxl (method move): %zu pages of column %s could not be moved to node %d\n",
+                     result.pages_not_moved, column_name.c_str(), numa_node_id);
+        return false;
+    }
+    return true;
+}
+
+bool MigrationEngine::run_parallel_page_moves(const std::vector<MigrationRequest> &requests, const std::string &label)
+{
+    // Last request per column counts; keep the order of first appearance.
+    auto columns = std::vector<std::string>{};
+    auto target_of = std::unordered_map<std::string, int>{};
+    auto ok = true;
+    for (const auto &request : requests)
+    {
+        if (const auto error = _page_move_error(request.table, request.column_name))
+        {
+            std::fprintf(stderr, "hsh queue end (method move): %s\n", error->c_str());
+            ok = false;
+            continue;
+        }
+        if (target_of.emplace(request.column_name, request.numa_node).second)
+        {
+            columns.push_back(request.column_name);
+        }
+        else
+        {
+            target_of[request.column_name] = request.numa_node;
+        }
+    }
+    if (!ok)
+    {
+        std::fprintf(stderr, "hsh queue end (method move): nothing was moved\n");
+        return false;
+    }
+
+    auto pools_of_column = std::vector<std::vector<std::shared_ptr<NumaMonotonicResource>>>(columns.size());
+    auto moves = std::vector<std::pair<NumaMonotonicResource *, int>>{};
+    auto column_moves = std::vector<bool>(columns.size(), false);
+    auto columns_moved = size_t{0};
+    auto bytes_moved = size_t{0};
+    for (auto index = size_t{0}; index < columns.size(); ++index)
+    {
+        const auto node = target_of.at(columns[index]);
+        auto already_there = true;
+        auto column_bytes = size_t{0};
+        for (const auto pool_id : _columns_to_pools_mapping.at(columns[index]))
+        {
+            auto pool = _pool_manager.get_pool(pool_id);
+            already_there &= static_cast<int>(pool->numa_node()) == node;
+            column_bytes += pool->allocated_bytes();
+            pools_of_column[index].push_back(std::move(pool));
+        }
+        if (already_there)
+        {
+            continue;
+        }
+        column_moves[index] = true;
+        ++columns_moved;
+        bytes_moved += column_bytes;
+        for (const auto &pool : pools_of_column[index])
+        {
+            moves.emplace_back(pool.get(), node);
+        }
+    }
+
+    const auto start_time = std::chrono::high_resolution_clock::now();
+    const auto result = NumaMonotonicResource::move_pages_to_nodes(moves, page_move_threads);
+    const auto end_time = std::chrono::high_resolution_clock::now();
+
+    if (print_migration_stats)
+    {
+        const auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(end_time - start_time).count();
+        const auto bandwidth = duration > 0 ? (static_cast<double>(bytes_moved) / (1ULL << 30)) /
+                                                  (static_cast<double>(duration) / 1e9)
+                                            : 0.0;
+        std::printf("##ParallelMigration(%s): %zu columns, %zu bytes in %ld ns (%.2f GB/s aggregate), method move",
+                    label.c_str(), columns_moved, bytes_moved, duration, bandwidth);
+        if (columns_moved < columns.size())
+        {
+            std::printf(", %zu columns already on their node", columns.size() - columns_moved);
+        }
+        std::printf("\n");
+    }
+    for (auto index = size_t{0}; index < columns.size(); ++index)
+    {
+        if (column_moves[index])
+        {
+            _report_small_pages_after_move(columns[index], target_of.at(columns[index]), pools_of_column[index]);
+        }
+    }
+    if (result.pages_not_moved > 0)
+    {
+        std::fprintf(stderr, "hsh queue end (method move): %zu pages could not be moved\n", result.pages_not_moved);
+        return false;
+    }
+    return true;
 }
 
 std::unordered_map<int, MemResourceStatus> &MigrationEngine::aggregate_migrated_status()

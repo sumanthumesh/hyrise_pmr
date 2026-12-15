@@ -20,6 +20,7 @@
 #include <malloc.h>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -59,6 +60,30 @@ class MigrationEngine
 
     // Run migrations for all requests with a shared thread pool and round-robin task interleaving.
     void run_parallel_migrations(const std::vector<MigrationRequest>& requests, const std::string& label = "");
+
+    // How move2cxl and `hsh queue end` place a column (`setting migration_method copy|move`).
+    //  - Copy: copy the column's segments into new pools on the target node and free the old storage (heap or pools).
+    //  - Move: move the pages of the pools that already hold the column to the target node in place
+    //    (NumaMonotonicResource::move_pages_to_nodes). Only for columns that are in pools, i.e. were copied once.
+    enum class MigrationMethod
+    {
+        Copy,
+        Move
+    };
+    static const char *migration_method_name(MigrationMethod method);
+
+    /**
+     * MigrationMethod::Move for one column: moves the pages of all pools that hold `column_name` to `numa_node_id`,
+     * with page_move_threads threads. Returns false, and moves nothing, if the column is not in `table` or not in
+     * pools; also returns false if some pages could not be moved. Skips a column whose pools are all on the node.
+     */
+    bool move_column(const std::shared_ptr<Table> &table, const std::string &column_name, int numa_node_id);
+    /**
+     * MigrationMethod::Move for a queue (`hsh queue end`): moves the pools of all requested columns together, with
+     * page_move_threads threads in total. Checks every request first and moves nothing if one fails the checks of
+     * move_column. If a column is requested more than once, the last request counts.
+     */
+    bool run_parallel_page_moves(const std::vector<MigrationRequest> &requests, const std::string &label = "");
     /**
      * Copy the given chunks' segments of one column into `memory_resource`, in parallel.
      * Returns the (sorted) chunk IDs whose segment did not fit and still need a pool.
@@ -216,8 +241,19 @@ class MigrationEngine
     static bool print_migration_stats;
     // Threads used to copy a column's segments. 0 = auto (min(hardware_concurrency, 16)).
     static size_t migration_threads;
+    // Method used by move2cxl and the migration queue. Copy by default.
+    static MigrationMethod migration_method;
+    // Threads used to move pages (MigrationMethod::Move), per move2cxl or per queue.
+    static size_t page_move_threads;
 
     private:
+    // Why `column_name` cannot be moved by page moves, or nullopt if it can.
+    std::optional<std::string> _page_move_error(const std::shared_ptr<Table> &table,
+                                                const std::string &column_name) const;
+    // Warns on stderr about pools of `column_name` that are not on huge pages after a page move.
+    void _report_small_pages_after_move(const std::string &column_name, int numa_node_id,
+                                        const std::vector<std::shared_ptr<NumaMonotonicResource>> &pools) const;
+
     MemPoolManager& _pool_manager;
     std::unordered_map<std::string, std::deque<size_t>> _columns_to_pools_mapping;
     std::unordered_map<int, MemResourceStatus> _migrated_status;

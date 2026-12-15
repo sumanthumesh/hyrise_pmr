@@ -3,6 +3,7 @@
 #include <setjmp.h> // NOLINT(hicpp-deprecated-headers,modernize-deprecated-headers)
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -1387,6 +1388,45 @@ int Console::_change_runtime_setting(const std::string &input)
         return 0;
     }
 
+    if (property == "migration_method")
+    {
+        if (value == "copy")
+        {
+            MigrationEngine::migration_method = MigrationEngine::MigrationMethod::Copy;
+        }
+        else if (value == "move")
+        {
+            MigrationEngine::migration_method = MigrationEngine::MigrationMethod::Move;
+        }
+        else
+        {
+            out("Usage: migration_method (copy|move). Current: " +
+                std::string{MigrationEngine::migration_method_name(MigrationEngine::migration_method)} + "\n");
+            // Without a value, this only reports the current method.
+            return value == property ? 0 : 1;
+        }
+        out("Migration method set to " +
+            std::string{MigrationEngine::migration_method_name(MigrationEngine::migration_method)} + "\n");
+        return 0;
+    }
+
+    if (property == "page_move_threads")
+    {
+        const auto is_digit = [](const char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; };
+        // At most 6 digits, so that std::stoull cannot overflow.
+        const auto is_number = !value.empty() && value.size() <= 6 && std::all_of(value.begin(), value.end(), is_digit);
+        const auto thread_count = is_number ? std::stoull(value) : 0;
+        if (thread_count == 0)
+        {
+            out("Usage: page_move_threads N (N >= 1). Current: " +
+                std::to_string(MigrationEngine::page_move_threads) + "\n");
+            return value == property ? 0 : 1;
+        }
+        MigrationEngine::page_move_threads = thread_count;
+        out("Page moves use " + std::to_string(thread_count) + " threads\n");
+        return 0;
+    }
+
     if (property == "print_migration_stats")
     {
         if (value == "on")
@@ -1669,6 +1709,7 @@ int Console::_move2cxl(const std::string &args)
         // clang-format off
     out("Usage: ");
     out("  move2cxl TABLE_NAME COLUMN_NAME NUMA_NODE  Move the column to cxl memory \n");  // NOLINT(whitespace/line_length)
+    out("  (setting migration_method copy|move: copy into new pools, or move the pages of the column's pools)\n");  // NOLINT(whitespace/line_length)
 
         // clang-format on
         return ReturnCode::Error;
@@ -1699,9 +1740,21 @@ int Console::_move2cxl(const std::string &args)
 
     size_t moved_bytes = 0;
 
+    const auto method = MigrationEngine::migration_method;
     auto start_migration = std::chrono::system_clock::now();
 
-    migration_engine->migrate_column(table_ptr, column_name, numa_node);
+    if (method == MigrationEngine::MigrationMethod::Move)
+    {
+        if (!migration_engine->move_column(table_ptr, column_name, numa_node))
+        {
+            migration_engine->aggregate_migrated_status();
+            return ReturnCode::Error;
+        }
+    }
+    else
+    {
+        migration_engine->migrate_column(table_ptr, column_name, numa_node);
+    }
     auto end_migration = std::chrono::system_clock::now();
 
     auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(end_migration - start_migration);
@@ -1714,7 +1767,8 @@ int Console::_move2cxl(const std::string &args)
     // std::cout << moved_bytes << "," << duration.count() << "," << ((double)moved_bytes * std::pow(2, -30)) / ((double)duration.count() * 1e-9) << "GB/s\n";
     // std::cout << "Migration Duration: " << duration.count() << "ns\n";
     std::ofstream migration_log("migration_log.txt", std::ios_base::app);
-    migration_log << table_name << "," << column_name << "," << "," << moved_bytes << "," << duration.count() << "\n";
+    migration_log << table_name << "," << column_name << "," << MigrationEngine::migration_method_name(method) << ","
+                  << moved_bytes << "," << duration.count() << "\n";
     migration_log.close();
 
     // Recalculate memory usage after migration
@@ -2130,7 +2184,9 @@ int Console::_hshell(const std::string &args)
         {
             _migration_queue.clear();
             _migration_queue_active = true;
-            out("Migration queue open\n");
+            _migration_queue_method = MigrationEngine::migration_method;
+            out("Migration queue open (method " +
+                std::string{MigrationEngine::migration_method_name(_migration_queue_method)} + ")\n");
         }
         else if (arguments[1] == "end")
         {
@@ -2141,7 +2197,8 @@ int Console::_hshell(const std::string &args)
                 return ReturnCode::Ok;
             }
 
-            out("Running " + std::to_string(_migration_queue.size()) + " migrations in parallel\n");
+            out("Running " + std::to_string(_migration_queue.size()) + " migrations in parallel (method " +
+                std::string{MigrationEngine::migration_method_name(_migration_queue_method)} + ")\n");
             auto &migration_engine = Hyrise::get().migration_engine;
             auto &sm = Hyrise::get().storage_manager;
 
@@ -2151,10 +2208,22 @@ int Console::_hshell(const std::string &args)
                 requests.push_back({sm.get_table(m.table_name), m.column_name, m.numa_node});
             }
 
-            migration_engine->run_parallel_migrations(requests, Hyrise::get().label);
+            auto moved = true;
+            if (_migration_queue_method == MigrationEngine::MigrationMethod::Move)
+            {
+                moved = migration_engine->run_parallel_page_moves(requests, Hyrise::get().label);
+            }
+            else
+            {
+                migration_engine->run_parallel_migrations(requests, Hyrise::get().label);
+            }
 
             migration_engine->aggregate_migrated_status();
             _migration_queue.clear();
+            if (!moved)
+            {
+                return ReturnCode::Error;
+            }
             out("Parallel migration done\n");
         }
         else

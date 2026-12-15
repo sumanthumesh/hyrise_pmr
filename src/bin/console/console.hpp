@@ -10,6 +10,7 @@
 #include "operators/print.hpp"
 #include "sql/sql_pipeline.hpp"
 #include "sql/sql_plan_cache.hpp"
+#include "storage/migration.hpp"
 #include "storage/table.hpp"
 #include "utils/singleton.hpp"
 
@@ -189,6 +190,8 @@ class Console : public Singleton<Console>
     };
     bool _migration_queue_active{false};
     std::vector<QueuedMigration> _migration_queue;
+    // MigrationEngine::migration_method at `hsh queue start`; the whole queue runs with it.
+    MigrationEngine::MigrationMethod _migration_queue_method{MigrationEngine::MigrationMethod::Copy};
 
     // Query batches: `hsh query_queue start`, queued `script`s / SQL, `hsh query_queue end`.
     struct QueuedQuery {

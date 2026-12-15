@@ -9,6 +9,7 @@
 #include <memory_resource>
 #include <mutex>
 #include <numa.h>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -30,6 +31,21 @@ struct NumaAllocation
 // the physical memory up front.
 NumaAllocation allocate_on_numa_node(std::size_t bytes, int node, bool prefault = false);
 void free_numa_allocation(const NumaAllocation &allocation);
+// Whether allocate_on_numa_node backs a request of `bytes` with 2 MiB pages (otherwise 4 KiB pages).
+bool numa_allocation_uses_huge_pages(std::size_t bytes);
+
+class NumaMonotonicResource;
+
+// Outcome of NumaMonotonicResource::move_pages_to_nodes.
+struct PageMoveResult
+{
+    // Used part of the moved pools, rounded up to whole pages: what was handed to the kernel to move.
+    std::size_t bytes{0};
+    // Pages still not on their target node after one retry. A pool with such pages keeps its old node.
+    std::size_t pages_not_moved{0};
+    // 2 MiB blocks of huge-page pools that were not one huge page before the move and were moved 4 KiB page by page.
+    std::size_t small_page_blocks{0};
+};
 
 // NUMA-backed bump allocator. One numa_alloc upfront; every do_allocate advances an
 // atomic bump pointer via lock-free CAS, so multiple threads can allocate concurrently
@@ -56,6 +72,7 @@ class alignas(64) NumaMonotonicResource : public std::pmr::memory_resource
           _size(_allocation.size),
           _numa_node(numa_node),
           _serialize(serialize),
+          _huge_pages(numa_allocation_uses_huge_pages(size_bytes)),
           _buffer(static_cast<char *>(_allocation.ptr)),
           _end(_buffer + _size),
           _next(_buffer)
@@ -116,6 +133,22 @@ class alignas(64) NumaMonotonicResource : public std::pmr::memory_resource
     {
         return _numa_node;
     }
+
+    // Used part of the pool (everything below the bump pointer), rounded up to whole pages of the pool's page size.
+    std::size_t used_bytes() const;
+
+    // Moves the pages of each pool in `moves` to the pool's target node in place (move_pages), using `thread_count`
+    // threads for all of them together. Unlike a copy, the data keeps its addresses, so segments and every pointer
+    // into the pools stay valid. Per pool: rebind the mapping to the target node (so later faults land there), release
+    // the never-used tail instead of moving it (MADV_DONTNEED), move the used part, and record the new node -- unless
+    // some pages could not be moved, in which case the pool keeps its old node (see PageMoveResult). Pools already on
+    // their target node are skipped. The pools must not be allocated from concurrently.
+    static PageMoveResult move_pages_to_nodes(const std::vector<std::pair<NumaMonotonicResource *, int>> &moves,
+                                              std::size_t thread_count);
+
+    // Bytes of the used part that are backed by huge pages, via the PAGEMAP_SCAN ioctl (Linux 6.7+). nullopt if the
+    // kernel does not support it, and for pools on 4 KiB pages.
+    std::optional<std::size_t> used_bytes_on_huge_pages() const;
 
     void reset_peak();
 
@@ -197,8 +230,9 @@ class alignas(64) NumaMonotonicResource : public std::pmr::memory_resource
     // Raises the recorded peak to `live` if it is higher (only when track_peak is set).
     void _update_peak(std::size_t live);
 
-    // Cache line 0, together with the vtable pointer: written only by the constructor, read on every allocation
-    // (_end), on every Greedy deallocation (_buffer, _end) and on every virtual call (the vtable pointer).
+    // Cache line 0, together with the vtable pointer: written only by the constructor (and _numa_node by
+    // move_pages_to_nodes), read on every allocation (_end), on every Greedy deallocation (_buffer, _end) and on every
+    // virtual call (the vtable pointer).
     NumaAllocation _allocation{};
     std::size_t _size{};
     int _numa_node{-1};
@@ -206,6 +240,8 @@ class alignas(64) NumaMonotonicResource : public std::pmr::memory_resource
     // mark it that way externally. No longer used for synchronization — the resource
     // is lock-free and always safe for concurrent allocate.
     bool _serialize{false};
+    // Whether the mapping is on 2 MiB pages (2 MiB-aligned, a multiple of 2 MiB) or on 4 KiB pages.
+    bool _huge_pages{false};
     char *_buffer{};
     char *_end{};
 

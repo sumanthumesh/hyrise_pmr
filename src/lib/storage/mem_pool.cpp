@@ -9,10 +9,15 @@
 #include <cerrno>
 #include <stdexcept>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <thread>
 
+#include <fcntl.h>
+#include <linux/ioctl.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 using namespace hyrise;
 
@@ -113,7 +118,7 @@ NumaAllocation allocate_on_numa_node(std::size_t bytes, int node, bool prefault)
 
     // Pools smaller than a huge page use 4 KiB pages: a 2 MiB page for a column of a few hundred bytes would be
     // almost entirely empty (TPC-DS SF 10 has 256 such columns, 57 MiB of data that took 512 MiB of huge pages).
-    const auto use_huge_pages = bytes >= HUGE_PAGE_SIZE;
+    const auto use_huge_pages = numa_allocation_uses_huge_pages(bytes);
     const auto page_size = use_huge_pages ? HUGE_PAGE_SIZE : SMALL_PAGE_SIZE;
     const auto mapped_size = (bytes + page_size - 1) & ~(page_size - 1);
 
@@ -205,6 +210,296 @@ void free_numa_allocation(const NumaAllocation &allocation)
     {
         munmap(allocation.ptr, allocation.size);
     }
+}
+
+bool numa_allocation_uses_huge_pages(std::size_t bytes)
+{
+    return bytes >= HUGE_PAGE_SIZE;
+}
+
+std::size_t NumaMonotonicResource::used_bytes() const
+{
+    const auto page_size = _huge_pages ? HUGE_PAGE_SIZE : SMALL_PAGE_SIZE;
+    return std::min(_size, (bump_ptr_offset() + page_size - 1) & ~(page_size - 1));
+}
+
+PageMoveResult NumaMonotonicResource::move_pages_to_nodes(
+    const std::vector<std::pair<NumaMonotonicResource *, int>> &moves, std::size_t thread_count)
+{
+    auto result = PageMoveResult{};
+
+    // A piece of one pool's used part that one thread moves with one or a few move_pages() calls: up to 32 huge pages
+    // (64 MiB), so that a large pool is spread over the threads, or a whole pool on 4 KiB pages (below 2 MiB).
+    struct Unit
+    {
+        std::size_t move_index;
+        char *begin;
+        std::size_t bytes;
+    };
+    constexpr auto HUGE_PAGES_PER_UNIT = std::size_t{32};
+    auto units = std::vector<Unit>{};
+
+    // 1. Per pool, serially: rebind and release the unused tail. mbind without MPOL_MF_MOVE only changes the policy;
+    //    with it, mbind would move the data too, but one large call stalls page faults in all other threads of the
+    //    process for milliseconds (HANDOFF §18.3), and it cannot be spread over threads.
+    const auto node_count = static_cast<std::size_t>(numa_max_node()) + 1;
+    for (auto move_index = std::size_t{0}; move_index < moves.size(); ++move_index)
+    {
+        auto *pool = moves[move_index].first;
+        const auto node = moves[move_index].second;
+        if (pool->_size == 0 || pool->_numa_node == node)
+        {
+            continue;
+        }
+        auto node_mask = std::vector<unsigned long>((node_count + BITS_PER_MASK_WORD - 1) / BITS_PER_MASK_WORD, 0UL);
+        node_mask[static_cast<std::size_t>(node) / BITS_PER_MASK_WORD] |=
+            1UL << (static_cast<std::size_t>(node) % BITS_PER_MASK_WORD);
+        if (mbind(pool->_buffer, pool->_size, MPOL_BIND, node_mask.data(), node_count + 1, 0) != 0)
+        {
+            std::cerr << "mbind of a pool to node " << node << " failed: " << std::strerror(errno) << "\n";
+        }
+
+        const auto used = pool->used_bytes();
+        if (used < pool->_size && madvise(pool->_buffer + used, pool->_size - used, MADV_DONTNEED) != 0)
+        {
+            std::cerr << "madvise(MADV_DONTNEED) of a pool's unused tail failed: " << std::strerror(errno) << "\n";
+        }
+        result.bytes += used;
+
+        const auto unit_bytes = pool->_huge_pages ? HUGE_PAGES_PER_UNIT * HUGE_PAGE_SIZE : used;
+        for (auto offset = std::size_t{0}; offset < used; offset += unit_bytes)
+        {
+            units.push_back({move_index, pool->_buffer + offset, std::min(unit_bytes, used - offset)});
+        }
+    }
+
+    // 2. Move the units in parallel.
+    auto pages_not_moved = std::vector<std::atomic<std::size_t>>(moves.size());
+    auto small_page_blocks = std::atomic<std::size_t>{0};
+    auto next_unit = std::atomic<std::size_t>{0};
+
+    const auto worker = [&]
+    {
+        auto pages = std::vector<void *>{};
+        auto nodes = std::vector<int>{};
+        auto status = std::vector<int>{};
+        auto failed = std::vector<void *>{};
+
+        // Moves `pages` to `node`; appends the ones that did not get there to `failed`. -ENOENT (never touched) and
+        // -EFAULT (no page of its own, e.g. the zero page) are not failures: such a page is faulted in on the new node
+        // when it is written.
+        const auto move = [&](const int node)
+        {
+            nodes.assign(pages.size(), node);
+            status.assign(pages.size(), 0);
+            if (move_pages(0, pages.size(), pages.data(), nodes.data(), status.data(), MPOL_MF_MOVE) < 0)
+            {
+                failed.insert(failed.end(), pages.begin(), pages.end());
+                return;
+            }
+            for (auto index = std::size_t{0}; index < pages.size(); ++index)
+            {
+                const auto page_status = status[index];
+                if (page_status == node || page_status == -ENOENT || page_status == -EFAULT)
+                {
+                    continue;
+                }
+                failed.push_back(pages[index]);
+            }
+        };
+
+        for (;;)
+        {
+            const auto unit_index = next_unit.fetch_add(1, std::memory_order_relaxed);
+            if (unit_index >= units.size())
+            {
+                return;
+            }
+            const auto &unit = units[unit_index];
+            auto *pool = moves[unit.move_index].first;
+            const auto node = moves[unit.move_index].second;
+            failed.clear();
+
+            if (!pool->_huge_pages)
+            {
+                pages.clear();
+                for (auto offset = std::size_t{0}; offset < unit.bytes; offset += SMALL_PAGE_SIZE)
+                {
+                    pages.push_back(unit.begin + offset);
+                }
+                move(node);
+            }
+            else
+            {
+                // One address per 2 MiB block: for a huge page, that moves the whole page.
+                const auto block_count = unit.bytes / HUGE_PAGE_SIZE;
+                pages.clear();
+                for (auto block = std::size_t{0}; block < block_count; ++block)
+                {
+                    pages.push_back(unit.begin + block * HUGE_PAGE_SIZE);
+                }
+                move(node);
+                auto first_page_failed = std::vector<bool>(block_count, false);
+                for (auto *page : failed)
+                {
+                    first_page_failed[static_cast<std::size_t>(static_cast<char *>(page) - unit.begin) /
+                                      HUGE_PAGE_SIZE] = true;
+                }
+                failed.clear();
+
+                // A block that was not one huge page consists of 4 KiB pages, of which only the first has moved. It
+                // is recognized by its last 4 KiB page not being on the target node (move_pages() without target
+                // nodes only reports), and is then moved 4 KiB page by page (again from its first page, which also
+                // retries a huge page whose move failed).
+                pages.clear();
+                for (auto block = std::size_t{0}; block < block_count; ++block)
+                {
+                    pages.push_back(unit.begin + (block + 1) * HUGE_PAGE_SIZE - SMALL_PAGE_SIZE);
+                }
+                status.assign(pages.size(), 0);
+                if (move_pages(0, pages.size(), pages.data(), nullptr, status.data(), 0) != 0)
+                {
+                    status.assign(pages.size(), -1); // Unknown: treat every block as unmoved.
+                }
+                auto block_pages = std::vector<void *>{};
+                for (auto block = std::size_t{0}; block < block_count; ++block)
+                {
+                    if (status[block] == node)
+                    {
+                        continue;
+                    }
+                    if (!first_page_failed[block])
+                    {
+                        small_page_blocks.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    auto *block_begin = unit.begin + block * HUGE_PAGE_SIZE;
+                    for (auto offset = std::size_t{0}; offset < HUGE_PAGE_SIZE; offset += SMALL_PAGE_SIZE)
+                    {
+                        block_pages.push_back(block_begin + offset);
+                    }
+                }
+                if (!block_pages.empty())
+                {
+                    pages = std::move(block_pages);
+                    move(node);
+                }
+            }
+
+            // One retry for pages the kernel could not move right away (e.g. -EBUSY while briefly pinned).
+            if (!failed.empty())
+            {
+                pages = failed;
+                failed.clear();
+                move(node);
+                pages_not_moved[unit.move_index].fetch_add(failed.size(), std::memory_order_relaxed);
+            }
+        }
+    };
+
+    const auto threads_to_use = std::max(std::size_t{1}, std::min(thread_count, units.size()));
+    auto threads = std::vector<std::thread>{};
+    threads.reserve(threads_to_use - 1);
+    for (auto thread_index = std::size_t{1}; thread_index < threads_to_use; ++thread_index)
+    {
+        threads.emplace_back(worker);
+    }
+    worker();
+    for (auto &thread : threads)
+    {
+        thread.join();
+    }
+
+    // 3. Record the new node of every pool that moved completely.
+    for (auto move_index = std::size_t{0}; move_index < moves.size(); ++move_index)
+    {
+        const auto not_moved = pages_not_moved[move_index].load(std::memory_order_relaxed);
+        result.pages_not_moved += not_moved;
+        if (not_moved == 0)
+        {
+            moves[move_index].first->_numa_node = moves[move_index].second;
+        }
+    }
+    result.small_page_blocks = small_page_blocks.load(std::memory_order_relaxed);
+    return result;
+}
+
+namespace
+{
+// The PAGEMAP_SCAN ioctl of /proc/PID/pagemap (Linux 6.7, <linux/fs.h>), declared here because the kernel headers
+// this is built against may predate it.
+struct PagemapRegion
+{
+    std::uint64_t start;
+    std::uint64_t end;
+    std::uint64_t categories;
+};
+struct PagemapScanArg
+{
+    std::uint64_t size;
+    std::uint64_t flags;
+    std::uint64_t start;
+    std::uint64_t end;
+    std::uint64_t walk_end;
+    std::uint64_t vec;
+    std::uint64_t vec_len;
+    std::uint64_t max_pages;
+    std::uint64_t category_inverted;
+    std::uint64_t category_mask;
+    std::uint64_t category_anyof_mask;
+    std::uint64_t return_mask;
+};
+constexpr auto PAGEMAP_SCAN_REQUEST = _IOWR('f', 16, PagemapScanArg);
+constexpr auto PAGEMAP_PAGE_IS_HUGE = std::uint64_t{1} << 6; // PMD-mapped THP or hugetlb
+} // namespace
+
+std::optional<std::size_t> NumaMonotonicResource::used_bytes_on_huge_pages() const
+{
+    if (!_huge_pages)
+    {
+        return std::nullopt;
+    }
+    const auto fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+    {
+        return std::nullopt;
+    }
+    const auto end = reinterpret_cast<std::uint64_t>(_buffer) + used_bytes();
+    auto regions = std::vector<PagemapRegion>(64);
+    auto arg = PagemapScanArg{};
+    arg.size = sizeof(arg);
+    arg.start = reinterpret_cast<std::uint64_t>(_buffer);
+    arg.end = end;
+    arg.vec = reinterpret_cast<std::uint64_t>(regions.data());
+    arg.vec_len = regions.size();
+    arg.category_mask = PAGEMAP_PAGE_IS_HUGE; // report only regions on huge pages
+    arg.return_mask = PAGEMAP_PAGE_IS_HUGE;
+
+    auto huge_bytes = std::size_t{0};
+    auto supported = true;
+    while (arg.start < end)
+    {
+        const auto region_count = ioctl(fd, PAGEMAP_SCAN_REQUEST, &arg);
+        if (region_count < 0)
+        {
+            supported = false;
+            break;
+        }
+        for (auto index = 0; index < region_count; ++index)
+        {
+            huge_bytes += regions[static_cast<std::size_t>(index)].end - regions[static_cast<std::size_t>(index)].start;
+        }
+        if (arg.walk_end <= arg.start)
+        {
+            break;
+        }
+        arg.start = arg.walk_end; // the walk stops early when `regions` is full
+    }
+    close(fd);
+    if (!supported)
+    {
+        return std::nullopt;
+    }
+    return huge_bytes;
 }
 
 size_t MemPoolManager::create_pool(uint64_t size, int numa_node, bool serialize, bool prefault)
