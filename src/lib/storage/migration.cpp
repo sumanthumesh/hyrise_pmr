@@ -2,8 +2,9 @@
 
 #include <algorithm>
 #include <atomic>
-#include <deque>
 #include <chrono>
+#include <deque>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -18,6 +19,26 @@ namespace
 {
 // Empirically, 16 threads already saturates the CXL copy bandwidth (~18 GB/s practical peak).
 constexpr size_t DEFAULT_MAX_MIGRATION_THREADS = 16;
+
+// Marks the current thread as one that handles a full pool itself (see NumaMonotonicResource::expect_exhaustion)
+// for as long as the guard lives.
+class ExpectPoolExhaustion
+{
+  public:
+    ExpectPoolExhaustion() : _previous(NumaMonotonicResource::expect_exhaustion)
+    {
+        NumaMonotonicResource::expect_exhaustion = true;
+    }
+    ~ExpectPoolExhaustion()
+    {
+        NumaMonotonicResource::expect_exhaustion = _previous;
+    }
+    ExpectPoolExhaustion(const ExpectPoolExhaustion &) = delete;
+    ExpectPoolExhaustion &operator=(const ExpectPoolExhaustion &) = delete;
+
+  private:
+    bool _previous;
+};
 
 size_t resolve_thread_count(size_t work_items, size_t configured)
 {
@@ -105,6 +126,8 @@ std::vector<ChunkID> MigrationEngine::migrate_chunks(std::shared_ptr<Table> &tab
     auto failed_mutex = std::mutex{};
 
     const auto worker = [&] {
+        // A full pool is handled below (the caller retries the segment in another pool), so skip the failure report.
+        const auto expect_exhaustion = ExpectPoolExhaustion{};
         for (;;)
         {
             const auto index = next_index.fetch_add(1, std::memory_order_relaxed);
@@ -149,6 +172,62 @@ std::vector<ChunkID> MigrationEngine::migrate_chunks(std::shared_ptr<Table> &tab
     return failed_chunk_ids;
 }
 
+std::deque<size_t> MigrationEngine::migrate_chunks_to_new_pools(std::shared_ptr<Table> &table, ColumnID column_id,
+                                                                std::vector<ChunkID> chunk_ids,
+                                                                const std::vector<size_t> &segment_sizes,
+                                                                int numa_node_id)
+{
+    auto pending_bytes = size_t{0};
+    for (const auto chunk_id : chunk_ids)
+    {
+        pending_bytes += segment_sizes[chunk_id];
+    }
+
+    // Size the pool to the segments, without headroom: a migrated segment takes the space memory_usage reported
+    // (within 0.1% for columns over 50 MiB), and allocate_on_numa_node rounds the pool up to a whole page. A pool that
+    // still runs out is followed by another one for the segments that did not fit.
+    auto pool_size = pending_bytes;
+    auto pools = std::deque<size_t>{};
+
+    std::sort(chunk_ids.begin(), chunk_ids.end()); // migrate_chunks returns sorted failures; binary_search below
+    while (!chunk_ids.empty())
+    {
+        // prefault=true: this pool is sized to the segments that are about to fill it, so faulting it
+        // in up front (in parallel) is strictly better than paying per-page faults inside the copy.
+        const auto pool_id = _pool_manager.create_pool(pool_size, numa_node_id, false, true);
+        auto memory_resource = _pool_manager.get_pool(pool_id);
+
+        const auto failed_chunk_ids = migrate_chunks(table, column_id, chunk_ids, memory_resource);
+
+        const auto segments_migrated_to_pool = chunk_ids.size() - failed_chunk_ids.size();
+        for (const auto chunk_id : chunk_ids)
+        {
+            if (!std::binary_search(failed_chunk_ids.begin(), failed_chunk_ids.end(), chunk_id))
+            {
+                pending_bytes -= segment_sizes[chunk_id];
+            }
+        }
+
+        if (segments_migrated_to_pool > 0)
+        {
+            pools.push_back(pool_id);
+            // Some segments were migrated. Size the next pool (if any) to the remaining segments.
+            pool_size = pending_bytes;
+        }
+        else
+        {
+            memory_resource.reset();
+            _pool_manager.delete_pool(pool_id);
+            // Not one segment fit, so a pool of the same size would just fail again.
+            pool_size = std::max(pool_size * 2, size_t{4096});
+        }
+
+        chunk_ids = failed_chunk_ids;
+    }
+
+    return pools;
+}
+
 void MigrationEngine::migrate_column(std::shared_ptr<Table> &table_name, const std::string &column_name, int numa_node_id)
 {
     // Skip if the column already lives in a dedicated pool on the requested node.
@@ -187,57 +266,10 @@ void MigrationEngine::migrate_column(std::shared_ptr<Table> &table_name, const s
     }
     // std::cout << "Migrating column " << column_name << " of size " << column_size << "B to NUMA node " << numa_node_id << "\n";
 
-    // Decide on an initial pool size
-    size_t pool_size = static_cast<size_t>((float)column_size * 1.2); // 20% overhead
-    // size_t pool_size = static_cast<size_t>((float)column_size * 0.9); // 10% undershoot
-
-    size_t bytes_migrated = 0;
-
-    std::deque<size_t> pools_used_for_column;
-
     auto start_time = std::chrono::high_resolution_clock::now();
 
-    while (!pending_chunk_ids.empty())
-    {
-        // prefault=true: this pool is sized to the column that is about to fill it, so faulting it
-        // in up front (in parallel) is strictly better than paying per-page faults inside the copy.
-        size_t pool_id = _pool_manager.create_pool(pool_size, numa_node_id, false, true);
-        auto memory_resource = _pool_manager.get_pool(pool_id);
-        // std::cout << "Pool " << pool_id << " created of size " << pool_size << "B for column " << column_name << " on NUMA node " << numa_node_id << "\n";
-
-        const auto failed_chunk_ids = migrate_chunks(table_name, column_id, pending_chunk_ids, memory_resource);
-
-        const auto segments_migrated_to_pool = pending_chunk_ids.size() - failed_chunk_ids.size();
-        for (const auto chunk_id : pending_chunk_ids)
-        {
-            if (!std::binary_search(failed_chunk_ids.begin(), failed_chunk_ids.end(), chunk_id))
-            {
-                bytes_migrated += segment_sizes[chunk_id];
-            }
-        }
-
-        if (segments_migrated_to_pool > 0)
-        {
-            pools_used_for_column.push_back(pool_id);
-            // std::cout << "Pool " << pool_id << " committed for column " << column_name << " with " << segments_migrated_to_pool << " segments\n";
-        }
-        else
-        {
-            memory_resource.reset();
-            _pool_manager.delete_pool(pool_id);
-            // std::cout << "Pool " << pool_id << " of size " << pool_size << "B discarded since it accomodated 0 segments\n";
-            // Not one segment fit, so growing by the remaining size would just fail again.
-            pool_size *= 2;
-        }
-
-        if (segments_migrated_to_pool > 0 && !failed_chunk_ids.empty())
-        {
-            // Some segments were migrated. Create a pool for the remaining size.
-            pool_size = static_cast<size_t>((float)(column_size - bytes_migrated) * 1.2); // 20% overhead
-        }
-
-        pending_chunk_ids = failed_chunk_ids;
-    }
+    const auto pools_used_for_column =
+        migrate_chunks_to_new_pools(table_name, column_id, std::move(pending_chunk_ids), segment_sizes, numa_node_id);
 
     // // Verify total migrated size
     // size_t total_migrated_size = 0;
@@ -318,9 +350,10 @@ void MigrationEngine::run_parallel_migrations(const std::vector<MigrationRequest
             ci.column_size += sz;
         }
 
-        const auto pool_size = static_cast<size_t>(static_cast<float>(ci.column_size) * 1.2f);
+        // Sized to the column without headroom, as in migrate_chunks_to_new_pools; segments that do not fit are
+        // migrated into further pools in Phase 3.
         // prefault=true: pages are faulted into the destination NUMA node before any copy starts
-        ci.pool_id = _pool_manager.create_pool(pool_size, ci.numa_node, false, true);
+        ci.pool_id = _pool_manager.create_pool(ci.column_size, ci.numa_node, false, true);
         ci.pool    = _pool_manager.get_pool(ci.pool_id);
 
         // Save old pool ids but do NOT free them yet — the chunks still hold shared_ptrs to
@@ -373,11 +406,14 @@ void MigrationEngine::run_parallel_migrations(const std::vector<MigrationRequest
 
     auto next_task    = std::atomic<size_t>{0};
     auto failed_mutex = std::mutex{};
-    auto failed_col_indices = std::vector<size_t>{};
+    // (column index, chunk) of every segment that did not fit into its column's pool.
+    auto failed_tasks = std::vector<std::pair<size_t, ChunkID>>{};
 
     const auto wall_start = std::chrono::high_resolution_clock::now();
 
     const auto worker = [&] {
+        // Pools are sized without headroom, so running out is expected; Phase 3 migrates the segments that did not fit.
+        const auto expect_exhaustion = ExpectPoolExhaustion{};
         for (;;) {
             const auto idx = next_task.fetch_add(1, std::memory_order_relaxed);
             if (idx >= tasks.size()) return;
@@ -389,7 +425,7 @@ void MigrationEngine::run_parallel_migrations(const std::vector<MigrationRequest
                 migrate_segment(chunk_ptr, seg_ptr, t.column_id, pool);
             } catch (const std::bad_alloc&) {
                 auto lock = std::lock_guard{failed_mutex};
-                failed_col_indices.push_back(t.col_idx);
+                failed_tasks.emplace_back(t.col_idx, t.chunk_id);
             }
         }
     };
@@ -400,25 +436,37 @@ void MigrationEngine::run_parallel_migrations(const std::vector<MigrationRequest
     worker();
     for (auto& thr : threads) thr.join();
 
+    // ---- Phase 3 (serial): migrate the segments that did not fit, then release the old pools ----
+    // Segments that did not fit still live in their old pools, so those pools may only be freed once these segments
+    // have been moved as well. The tasks hold references to the Phase 1 pools; drop them so that delete_pool (which
+    // requires the manager to hold the only reference) can remove a Phase 1 pool that ended up empty.
+    tasks.clear();
+    auto failed_chunks_per_column = std::map<size_t, std::vector<ChunkID>>{};
+    for (const auto& [col_idx, chunk_id] : failed_tasks) {
+        failed_chunks_per_column[col_idx].push_back(chunk_id);
+    }
+    for (auto& [col_idx, chunk_ids] : failed_chunks_per_column) {
+        auto& ci = col_infos[col_idx];
+        auto& column_pools = _columns_to_pools_mapping[ci.column_name];
+        if (chunk_ids.size() == static_cast<size_t>(ci.table->chunk_count())) {
+            // Not one segment fit into the Phase 1 pool: drop it rather than keep an empty pool.
+            column_pools.erase(std::find(column_pools.begin(), column_pools.end(), ci.pool_id));
+            ci.pool.reset();
+            _pool_manager.delete_pool(ci.pool_id);
+        }
+        const auto extra_pools =
+            migrate_chunks_to_new_pools(ci.table, ci.column_id, std::move(chunk_ids), ci.segment_sizes, ci.numa_node);
+        column_pools.insert(column_pools.end(), extra_pools.begin(), extra_pools.end());
+    }
+
+    // The reported time covers every segment copy (Phase 2 and the retries above), but not the release of the old
+    // pools below, nor the provisioning of the Phase 1 pools.
     const auto wall_end = std::chrono::high_resolution_clock::now();
 
-    // ---- Phase 3 (serial): release old pools and handle any overflow failures ----
-    // Old segments have been swapped out by replace_segment; it is now safe to free their pools.
+    // Every segment has now been swapped out by replace_segment; it is safe to free the old pools.
     for (const auto& ci : col_infos) {
         for (const auto old_id : ci.old_pool_ids) {
             _pool_manager.delete_pool(old_id);
-        }
-    }
-
-    if (!failed_col_indices.empty()) {
-        std::sort(failed_col_indices.begin(), failed_col_indices.end());
-        failed_col_indices.erase(std::unique(failed_col_indices.begin(), failed_col_indices.end()),
-                                 failed_col_indices.end());
-        for (const auto col_idx : failed_col_indices) {
-            const auto& ci = col_infos[col_idx];
-            std::fprintf(stderr, "run_parallel_migrations: pool overflow for column %s, "
-                                 "retrying serially\n", ci.column_name.c_str());
-            migrate_column(const_cast<std::shared_ptr<Table>&>(ci.table), ci.column_name, ci.numa_node);
         }
     }
 
@@ -429,8 +477,13 @@ void MigrationEngine::run_parallel_migrations(const std::vector<MigrationRequest
             wall_end - wall_start).count();
         const double bw = (static_cast<double>(total_bytes) / static_cast<double>(1ULL << 30))
                           / (static_cast<double>(duration_ns) / 1e9);
-        std::printf("##ParallelMigration(%s): %zu columns, %zu bytes in %ld ns (%.2f GB/s aggregate)\n",
+        std::printf("##ParallelMigration(%s): %zu columns, %zu bytes in %ld ns (%.2f GB/s aggregate)",
                     label.c_str(), col_infos.size(), total_bytes, duration_ns, bw);
+        if (!failed_tasks.empty()) {
+            std::printf(", %zu segments of %zu columns did not fit and were moved into further pools",
+                        failed_tasks.size(), failed_chunks_per_column.size());
+        }
+        std::printf("\n");
     }
 }
 

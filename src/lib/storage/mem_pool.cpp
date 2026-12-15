@@ -19,7 +19,18 @@ using namespace hyrise;
 namespace
 {
 constexpr std::size_t HUGE_PAGE_SIZE = std::size_t{2} << 20;
+constexpr std::size_t SMALL_PAGE_SIZE = std::size_t{4} << 10;
 constexpr std::size_t BITS_PER_MASK_WORD = 8 * sizeof(unsigned long);
+
+// Prefault for pools below one huge page (4 KiB pages): one byte per page. At most 511 pages, so this runs on the
+// calling thread; starting threads would cost more than the faults.
+void prefault_small(char *base, std::size_t bytes)
+{
+    for (auto offset = std::size_t{0}; offset < bytes; offset += SMALL_PAGE_SIZE)
+    {
+        base[offset] = 0;
+    }
+}
 
 // Write one byte into every huge page of [base, base + bytes) so the pages are faulted in
 // (and, thanks to the preceding mbind, placed on the target node) before anybody copies data
@@ -64,6 +75,7 @@ void prefault_parallel(char *base, std::size_t bytes)
 } // namespace
 
 bool NumaMonotonicResource::track_peak = false;
+thread_local bool NumaMonotonicResource::expect_exhaustion = false;
 
 // Allocate raw memory on a given NUMA node.
 //
@@ -72,13 +84,15 @@ bool NumaMonotonicResource::track_peak = false;
 // into a fresh pool costs a 4 KiB fault. That alone caps migration throughput at ~1.5-2 GB/s.
 // Instead we map a 2 MiB-aligned region, ask for THP explicitly, bind it to the target node, and
 // pre-fault it in parallel, so the actual segment copies hit warm, huge-page-backed memory.
+// Requests below 2 MiB are the exception: they get a plain mapping on 4 KiB pages (THP explicitly
+// disabled), since a huge page would be mostly empty.
 //
 // `prefault` is opt-in because it eagerly commits the whole mapping: right for a pool sized to the
 // data that is about to fill it, wrong for a deliberately oversized pool (`hsh new_mem 64000000000`)
-// that would otherwise only occupy what it actually uses. THP is requested either way.
+// that would otherwise only occupy what it actually uses. THP is requested either way (for 2 MiB and up).
 //
-// Returns the mapping, whose size is the requested size rounded up to a huge page. The caller must
-// release it with free_numa_allocation (NOT numa_free).
+// Returns the mapping, whose size is the requested size rounded up to a whole page (2 MiB, or 4 KiB
+// below 2 MiB). The caller must release it with free_numa_allocation (NOT numa_free).
 NumaAllocation allocate_on_numa_node(std::size_t bytes, int node, bool prefault)
 {
     if (numa_available() < 0)
@@ -97,37 +111,64 @@ NumaAllocation allocate_on_numa_node(std::size_t bytes, int node, bool prefault)
         return NumaAllocation{};
     }
 
-    const auto mapped_size = (bytes + HUGE_PAGE_SIZE - 1) & ~(HUGE_PAGE_SIZE - 1);
+    // Pools smaller than a huge page use 4 KiB pages: a 2 MiB page for a column of a few hundred bytes would be
+    // almost entirely empty (TPC-DS SF 10 has 256 such columns, 57 MiB of data that took 512 MiB of huge pages).
+    const auto use_huge_pages = bytes >= HUGE_PAGE_SIZE;
+    const auto page_size = use_huge_pages ? HUGE_PAGE_SIZE : SMALL_PAGE_SIZE;
+    const auto mapped_size = (bytes + page_size - 1) & ~(page_size - 1);
 
-    // Over-map by one huge page so we can hand back a 2 MiB-aligned start: the kernel only backs a
-    // region with huge pages on 2 MiB-aligned boundaries, so an unaligned start silently degrades
-    // most of the mapping to 4 KiB pages.
-    auto *raw = static_cast<char *>(mmap(nullptr, mapped_size + HUGE_PAGE_SIZE, PROT_READ | PROT_WRITE,
-                                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
-    if (raw == MAP_FAILED)
+    char *aligned = nullptr;
+    if (use_huge_pages)
     {
-        std::cerr << "Failed to map " << bytes << " bytes for node " << node << ": " << std::strerror(errno) << "\n";
-        std::abort();
-    }
+        // Over-map by one huge page so we can hand back a 2 MiB-aligned start: the kernel only backs a
+        // region with huge pages on 2 MiB-aligned boundaries, so an unaligned start silently degrades
+        // most of the mapping to 4 KiB pages.
+        auto *raw = static_cast<char *>(mmap(nullptr, mapped_size + HUGE_PAGE_SIZE, PROT_READ | PROT_WRITE,
+                                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
+        if (raw == MAP_FAILED)
+        {
+            std::cerr << "Failed to map " << bytes << " bytes for node " << node << ": " << std::strerror(errno) << "\n";
+            std::abort();
+        }
 
-    auto *aligned = reinterpret_cast<char *>((reinterpret_cast<std::uintptr_t>(raw) + HUGE_PAGE_SIZE - 1) &
-                                             ~(static_cast<std::uintptr_t>(HUGE_PAGE_SIZE) - 1));
-    // Trim the slack on both sides so the mapping is exactly [aligned, aligned + mapped_size).
-    if (aligned > raw)
-    {
-        munmap(raw, static_cast<std::size_t>(aligned - raw));
-    }
-    auto *tail = aligned + mapped_size;
-    auto *raw_end = raw + mapped_size + HUGE_PAGE_SIZE;
-    if (raw_end > tail)
-    {
-        munmap(tail, static_cast<std::size_t>(raw_end - tail));
-    }
+        aligned = reinterpret_cast<char *>((reinterpret_cast<std::uintptr_t>(raw) + HUGE_PAGE_SIZE - 1) &
+                                           ~(static_cast<std::uintptr_t>(HUGE_PAGE_SIZE) - 1));
+        // Trim the slack on both sides so the mapping is exactly [aligned, aligned + mapped_size).
+        if (aligned > raw)
+        {
+            munmap(raw, static_cast<std::size_t>(aligned - raw));
+        }
+        auto *tail = aligned + mapped_size;
+        auto *raw_end = raw + mapped_size + HUGE_PAGE_SIZE;
+        if (raw_end > tail)
+        {
+            munmap(tail, static_cast<std::size_t>(raw_end - tail));
+        }
 
-    if (madvise(aligned, mapped_size, MADV_HUGEPAGE) != 0)
+        if (madvise(aligned, mapped_size, MADV_HUGEPAGE) != 0)
+        {
+            // Not fatal: the pool still works, just with 4 KiB pages and the old throughput.
+            std::cerr << "madvise(MADV_HUGEPAGE) failed: " << std::strerror(errno) << "\n";
+        }
+    }
+    else
     {
-        // Not fatal: the pool still works, just with 4 KiB pages and the old throughput.
-        std::cerr << "madvise(MADV_HUGEPAGE) failed: " << std::strerror(errno) << "\n";
+        // mmap returns page-aligned memory, so no over-mapping is needed.
+        auto *raw = static_cast<char *>(mmap(nullptr, mapped_size, PROT_READ | PROT_WRITE,
+                                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
+        if (raw == MAP_FAILED)
+        {
+            std::cerr << "Failed to map " << bytes << " bytes for node " << node << ": " << std::strerror(errno) << "\n";
+            std::abort();
+        }
+        aligned = raw;
+
+        // Keeps the pool on 4 KiB pages also where transparent hugepages are set to "always" (the kernel may merge
+        // neighbouring small pools into one mapping and back it with huge pages).
+        if (madvise(aligned, mapped_size, MADV_NOHUGEPAGE) != 0)
+        {
+            std::cerr << "madvise(MADV_NOHUGEPAGE) failed: " << std::strerror(errno) << "\n";
+        }
     }
 
     // Bind before faulting -- the node is chosen at fault time, so the order matters. Note that this
@@ -145,7 +186,14 @@ NumaAllocation allocate_on_numa_node(std::size_t bytes, int node, bool prefault)
 
     if (prefault)
     {
-        prefault_parallel(aligned, mapped_size);
+        if (use_huge_pages)
+        {
+            prefault_parallel(aligned, mapped_size);
+        }
+        else
+        {
+            prefault_small(aligned, mapped_size);
+        }
     }
 
     return NumaAllocation{aligned, mapped_size};
@@ -226,10 +274,13 @@ void *NumaMonotonicResource::do_allocate(std::size_t bytes, std::size_t alignmen
     auto *aligned = _bump(bytes, alignment);
     if (!aligned)
     {
-        std::cerr << "NumaMonotonicResource allocation failed: requested " << bytes << " bytes with alignment " << alignment
-                  << ", but only " << (_end - _next.load(std::memory_order_relaxed))
-                  << " bytes remain in the pool of size " << _size << " on NUMA node " << _numa_node << "\n";
-        std::cerr << print_backtrace() << std::endl;
+        if (!expect_exhaustion)
+        {
+            std::cerr << "NumaMonotonicResource allocation failed: requested " << bytes << " bytes with alignment "
+                      << alignment << ", but only " << (_end - _next.load(std::memory_order_relaxed))
+                      << " bytes remain in the pool of size " << _size << " on NUMA node " << _numa_node << "\n";
+            std::cerr << print_backtrace() << std::endl;
+        }
         throw std::bad_alloc{};
     }
     _allocated_bytes.fetch_add(bytes, std::memory_order_relaxed);

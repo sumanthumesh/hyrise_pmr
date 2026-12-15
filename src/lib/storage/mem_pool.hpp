@@ -17,7 +17,8 @@
 #include "utils/debug_util.hpp"
 
 // A raw mapping owned by a NumaMonotonicResource. `size` is the requested size rounded up to a
-// 2 MiB huge page, and is what must be handed back to free_numa_allocation.
+// whole page (a 2 MiB huge page, or a 4 KiB page for requests below 2 MiB), and is what must be
+// handed back to free_numa_allocation.
 struct NumaAllocation
 {
     void *ptr{nullptr};
@@ -50,7 +51,7 @@ class alignas(64) NumaMonotonicResource : public std::pmr::memory_resource
                           std::pmr::memory_resource * /*upstream*/ = std::pmr::null_memory_resource(),
                           bool prefault = false)
         : _allocation(allocate_on_numa_node(size_bytes, numa_node, prefault)),
-          // The mapping is rounded up to a huge page; hand the rounded-up capacity to the bump
+          // The mapping is rounded up to a whole page; hand the rounded-up capacity to the bump
           // pointer rather than wasting the tail.
           _size(_allocation.size),
           _numa_node(numa_node),
@@ -169,6 +170,10 @@ class alignas(64) NumaMonotonicResource : public std::pmr::memory_resource
         return status;
     }
     static bool track_peak;
+    // Set by a thread whose caller handles std::bad_alloc from a full pool by retrying elsewhere (column migration,
+    // which sizes pools exactly and opens another pool for segments that did not fit). Suppresses the failure
+    // report, whose symbolized backtrace takes seconds; the exception is thrown either way.
+    static thread_local bool expect_exhaustion;
 
   protected:
     void *do_allocate(std::size_t bytes, std::size_t alignment) override;

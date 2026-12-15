@@ -67,6 +67,14 @@ class MigrationEngine
                                         const std::vector<ChunkID> &chunk_ids,
                                         std::shared_ptr<NumaMonotonicResource> &memory_resource);
     /**
+     * Copy the given chunks' segments of one column into new pools on `numa_node_id`. The first pool is sized to the
+     * segments (`segment_sizes`, indexed by ChunkID) without headroom; whatever does not fit goes into another pool
+     * sized to the rest, or twice as large if not one segment fit. Returns the IDs of the pools that hold segments.
+     */
+    std::deque<size_t> migrate_chunks_to_new_pools(std::shared_ptr<Table> &table, ColumnID column_id,
+                                                   std::vector<ChunkID> chunk_ids,
+                                                   const std::vector<size_t> &segment_sizes, int numa_node_id);
+    /**
      * Migrate a dictionary or value segment
      */
     void migrate_segment(std::shared_ptr<Chunk> &chunk_ptr, std::shared_ptr<AbstractSegment> &segment_ptr, ColumnID column_id, std::shared_ptr<NumaMonotonicResource> &memory_resource);
