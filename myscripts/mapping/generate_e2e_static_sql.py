@@ -66,6 +66,10 @@ def parse_args():
     run.add_argument("--track-peak", action="store_true",
                      help="record peak pool usage (setting track_peak on), e.g. for batch peaks in "
                           "batch_exec_info_<id>.json")
+    run.add_argument("--pool-size", type=float,
+                     help="size in GiB of each execution pool (2 on node 0, 3 on node 1). The pools only free "
+                          "memory at the reset between trials, so this must hold everything one query or batch "
+                          "allocates, not just its peak (default: the scale factor, i.e. SF x 1 GiB)")
 
     batches = parser.add_argument_group("workload (same options and defaults as generate_mappings.py)")
     batches.add_argument("--queries", type=int_list, default=TPCH_QUERIES,
@@ -88,6 +92,10 @@ def parse_args():
     args = parser.parse_args()
     if args.num_trials < 1:
         parser.error("--num-trials must be at least 1")
+    if args.pool_size is None:
+        args.pool_size = args.scaling_factor
+    if args.pool_size <= 0:
+        parser.error("--pool-size must be positive")
     if args.num_batches is None:
         args.num_batches = "all" if args.batch_size == 1 else str(DEFAULT_NUM_BATCHES)
     if args.num_batches != "all" and not args.num_batches.isdigit():
@@ -101,6 +109,7 @@ def main():
     queries_dir = os.path.abspath(args.queries_dir or f"{root}/../tpch_queries")
     output_file = os.path.abspath(args.output_file)
     scaling_factor = args.scaling_factor
+    pool_bytes = int(args.pool_size * 2**30)
 
     # One placement per migration script: (path, DAM bytes, table bytes, query ids the mapping was made for).
     placements = []
@@ -151,8 +160,8 @@ def main():
         "hsh mem_usage\n"
         f"script {root}/myscripts/all_cols_to_remote.sql\n"
         "hsh mem_usage\n"
-        f"hsh new_mem {int(scaling_factor*2**30)} 0 2 prefault\n"
-        f"hsh new_mem {int(scaling_factor*2**30)} 1 3 prefault\n"
+        f"hsh new_mem {pool_bytes} 0 2 prefault\n"
+        f"hsh new_mem {pool_bytes} 1 3 prefault\n"
         "hsh mem_usage\n"
         "setting workers 8\n"
         "setting mem_strategy Greedy\n"
@@ -190,7 +199,7 @@ def main():
         f.write(text)
     what = "queries" if args.batch_size == 1 else f"batches of {args.batch_size} (of {total} possible)"
     print(f"wrote {output_file}: {len(placements)} static placements x {len(batches)} {what} x "
-          f"{args.num_trials} trials", file=sys.stderr)
+          f"{args.num_trials} trials, execution pools {args.pool_size:g} GiB each", file=sys.stderr)
 
 
 if __name__ == "__main__":
