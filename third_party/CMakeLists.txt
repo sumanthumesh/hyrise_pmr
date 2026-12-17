@@ -164,6 +164,33 @@ endif()
 
 # Build tpcds_dbgen library
 set(TPCDS_KIT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/tpcds-kit/tools)
+
+# dsdgen's LogScale() in scaling.c sizes the log-scaled tables (item, customer, customer_address, store, warehouse,
+# promotion, web_page, web_site, call_center, reason) at non-standard scale factors by interpolating between the two
+# standard scale factors around it, but always adds the SF 1 rowcount as the base instead of the lower standard
+# scale factor's. For SF 11-99 these tables therefore come out near their SF 1 size (item: 24,000 rows at SF 16
+# instead of 108,000, while the sales tables keep growing). Compile a copy of scaling.c whose base is the lower
+# standard scale factor. Nothing changes at SF 1, 10, 100, ... (exact rowcounts) or SF 2-9 (lower point is SF 1).
+# The copy is made at configure time so the tpcds-kit submodule stays unmodified (HANDOFF §36).
+set(TPCDS_SCALING_SOURCE ${TPCDS_KIT_DIR}/scaling.c)
+set(TPCDS_SCALING_FIXED ${CMAKE_CURRENT_BINARY_DIR}/tpcds_scaling_logscale_fixed.c)
+file(READ ${TPCDS_SCALING_SOURCE} TPCDS_SCALING_TEXT)
+set(TPCDS_LOGSCALE_BASE_LINE "hgRowcount += dist_weight(NULL, \"rowcounts\", nTable + 1, nIndex);")
+string(FIND "${TPCDS_SCALING_TEXT}" "${TPCDS_LOGSCALE_BASE_LINE}" TPCDS_LOGSCALE_BASE_POS)
+if(TPCDS_LOGSCALE_BASE_POS EQUAL -1)
+  message(FATAL_ERROR "LogScale() in ${TPCDS_SCALING_SOURCE} no longer contains the line the fix replaces: "
+                      "${TPCDS_LOGSCALE_BASE_LINE}")
+endif()
+string(REPLACE "${TPCDS_LOGSCALE_BASE_LINE}"
+               "hgRowcount += dist_weight(NULL, \"rowcounts\", nTable + 1, i); /* Hyrise: base is the lower scale (was nIndex = 1) */"
+               TPCDS_SCALING_TEXT "${TPCDS_SCALING_TEXT}")
+# Write through configure_file so the copy's timestamp (and the rebuild) only changes when its content does.
+file(WRITE ${TPCDS_SCALING_FIXED}.tmp "${TPCDS_SCALING_TEXT}")
+configure_file(${TPCDS_SCALING_FIXED}.tmp ${TPCDS_SCALING_FIXED} COPYONLY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${TPCDS_SCALING_SOURCE})
+# The copy lives in the build directory; its #include "..." lines must still find the tpcds-kit headers.
+set_source_files_properties(${TPCDS_SCALING_FIXED} PROPERTIES COMPILE_OPTIONS "-iquote;${TPCDS_KIT_DIR}")
+
 add_library(tpcds_dbgen
   STATIC
   ${TPCDS_KIT_DIR}/address.c
@@ -189,7 +216,7 @@ add_library(tpcds_dbgen
   ${TPCDS_KIT_DIR}/tdefs.c
   ${TPCDS_KIT_DIR}/text.c
   ${TPCDS_KIT_DIR}/scd.c
-  ${TPCDS_KIT_DIR}/scaling.c
+  ${TPCDS_SCALING_FIXED}
   ${TPCDS_KIT_DIR}/release.c
   ${TPCDS_KIT_DIR}/sparse.c
   ${TPCDS_KIT_DIR}/validate.c
