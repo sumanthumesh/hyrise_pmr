@@ -21,6 +21,16 @@ void GreedyResource::set_limits(std::size_t local_live_limit, std::size_t remote
     _remote_live_limit.store(remote_live_limit, std::memory_order_relaxed);
 }
 
+std::size_t GreedyResource::local_live_bytes() const
+{
+    return _local_pool ? _local_pool->allocated_bytes() : 0;
+}
+
+std::size_t GreedyResource::remote_live_bytes() const
+{
+    return _remote_pool ? _remote_pool->allocated_bytes() : 0;
+}
+
 void *GreedyResource::do_allocate(std::size_t bytes, std::size_t alignment)
 {
     if (auto *pointer = _local_pool->try_allocate(bytes, alignment, _local_live_limit.load(std::memory_order_relaxed)))

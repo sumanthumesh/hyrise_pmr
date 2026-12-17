@@ -42,6 +42,9 @@ class alignas(64) GreedyResource : public std::pmr::memory_resource
     {
         return _remote_live_limit.load(std::memory_order_relaxed);
     }
+    // Live bytes of the local and remote pools, which do_allocate checks against the limits. 0 before set_pools.
+    std::size_t local_live_bytes() const;
+    std::size_t remote_live_bytes() const;
 
   protected:
     void *do_allocate(std::size_t bytes, std::size_t alignment) override;

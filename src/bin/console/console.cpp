@@ -2044,6 +2044,21 @@ int Console::_hshell(const std::string &args)
         // Computed by update_migrated_status above, so they reflect the migrations done so far.
         const auto greedy_limits = MemManager::get().greedy_limits();
         std::printf("Greedy live-byte limits for pools 2, 3: %lu, %lu\n", greedy_limits.first, greedy_limits.second);
+        // Occupancy as Greedy counts it: data outside the execution pools (taken off the capacity to get the limit)
+        // plus the execution pool's live bytes (checked against the limit on every allocation).
+        if (MemManager::get().strategy() == MemManager::AllocationStrategy::Greedy)
+        {
+            const auto [local, remote] = MemManager::get().greedy_occupancy();
+            std::printf("Greedy occupancy for nodes 0, 1: %zu, %zu of capacity %zu, %zu (other data %zu, %zu + execution "
+                        "pools 2, 3 live %zu, %zu)\n",
+                        local.other_bytes + local.execution_live_bytes, remote.other_bytes + remote.execution_live_bytes,
+                        local.capacity_bytes, remote.capacity_bytes, local.other_bytes, remote.other_bytes,
+                        local.execution_live_bytes, remote.execution_live_bytes);
+        }
+        else
+        {
+            std::printf("Greedy occupancy: not tracked, the strategy is not Greedy\n");
+        }
         std::cout<<"------------------------------------------\n";
     }
     else if (cmd == "track_mem")

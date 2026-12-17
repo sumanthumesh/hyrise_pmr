@@ -160,6 +160,25 @@ class MemManager : public MemoryResource, public Singleton<MemManager>
         return {_greedy_resource->local_live_limit(), _greedy_resource->remote_live_limit()};
     }
 
+    AllocationStrategy strategy() const
+    {
+        return _strategy;
+    }
+
+    // What the Greedy strategy counts as occupied on one node: the data outside the execution pools that was taken off
+    // the capacity when the limits were last computed (other_bytes; live_limit_bytes = capacity - other_bytes, or 0),
+    // plus the live bytes of the node's execution pool, which every allocation checks against the limit. Only
+    // meaningful while the Greedy strategy is active.
+    struct GreedyNodeOccupancy
+    {
+        size_t capacity_bytes{0};
+        size_t other_bytes{0};
+        size_t execution_live_bytes{0};
+        size_t live_limit_bytes{0};
+    };
+    // Nodes 0 and 1.
+    std::pair<GreedyNodeOccupancy, GreedyNodeOccupancy> greedy_occupancy() const;
+
   private:
     // Helper to find which pool owns a pointer
     int _find_pool_for_pointer(void *p) const;
@@ -182,6 +201,8 @@ class MemManager : public MemoryResource, public Singleton<MemManager>
     // Resource handed out under the Greedy strategy. Allocated once and never replaced, so pointers to it held by
     // operators and containers stay valid.
     std::unique_ptr<GreedyResource> _greedy_resource;
+    // Bytes on nodes 0 and 1 outside the execution pools, as of the last _update_greedy_limits (for greedy_occupancy).
+    std::pair<size_t, size_t> _greedy_other_bytes{0, 0};
 
     // Recomputes the Greedy limits: each node's capacity minus what already occupies that node outside the execution
     // pools (other MemManager pools, migrated columns as of the last update_migrated_status). Called when the

@@ -520,6 +520,17 @@ void MemManager::_update_greedy_limits()
     };
     _greedy_resource->set_limits(remaining(_local_mem_capacity_bytes, local_other),
                                  remaining(_remote_mem_capacity_bytes, remote_other));
+    _greedy_other_bytes = {local_other, remote_other};
+}
+
+std::pair<MemManager::GreedyNodeOccupancy, MemManager::GreedyNodeOccupancy> MemManager::greedy_occupancy() const
+{
+    return {
+        GreedyNodeOccupancy{_local_mem_capacity_bytes, _greedy_other_bytes.first, _greedy_resource->local_live_bytes(),
+                            _greedy_resource->local_live_limit()},
+        GreedyNodeOccupancy{_remote_mem_capacity_bytes, _greedy_other_bytes.second,
+                            _greedy_resource->remote_live_bytes(), _greedy_resource->remote_live_limit()},
+    };
 }
 
 // Defined here so that base_segment_encoder.hpp (and the four encoder headers downstream
