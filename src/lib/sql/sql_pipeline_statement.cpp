@@ -499,30 +499,25 @@ std::pair<SQLPipelineStatus, const std::shared_ptr<const Table> &> SQLPipelineSt
     if (Hyrise::get().track_access_delta() && !batch_mode) {
         post_execution_access_counters = collect_column_access_summary();
 
-        // Build a map of pre-execution totals keyed by (table_name, column_name), then diff against
-        // post-execution values. Columns present only after execution are treated as having a "before" total of 0.
-        auto pre_totals =
-            std::unordered_map<std::string, uint64_t>{};
-        pre_totals.reserve(pre_execution_access_counters.size());
-        for (const auto &entry : pre_execution_access_counters)
+        // Diff against the pre-execution snapshot. Columns present only after execution are treated as having a
+        // "before" count of 0. access_delta is the sum over the five access types; access_delta_by_type splits it.
+        auto column_access_deltas_json = nlohmann::json::array();
+        for (const auto &delta : column_access_deltas(pre_execution_access_counters, post_execution_access_counters))
         {
-            pre_totals[entry.table_name + "." + entry.column_name] = entry.total_accesses;
-        }
-
-        auto column_access_deltas = nlohmann::json::array();
-        for (const auto &entry : post_execution_access_counters)
-        {
-            const auto key = entry.table_name + "." + entry.column_name;
-            const auto before_it = pre_totals.find(key);
-            const auto before_value = before_it == pre_totals.end() ? uint64_t{0} : before_it->second;
-            const auto delta = static_cast<int64_t>(entry.total_accesses) - static_cast<int64_t>(before_value);
-            column_access_deltas.push_back({
-                {"table_name", entry.table_name},
-                {"column_name", entry.column_name},
-                {"access_delta", delta},
+            auto by_type = nlohmann::json::object();
+            for (const auto access_type : magic_enum::enum_values<SegmentAccessCounter::AccessType>())
+            {
+                by_type[SegmentAccessCounter::access_type_string_mapping.at(access_type)] =
+                    delta.delta_by_type[magic_enum::enum_index(access_type).value()];
+            }
+            column_access_deltas_json.push_back({
+                {"table_name", delta.table_name},
+                {"column_name", delta.column_name},
+                {"access_delta", delta.total_delta},
+                {"access_delta_by_type", by_type},
             });
         }
-        query_exec_info["column_access_deltas"] = column_access_deltas;
+        query_exec_info["column_access_deltas"] = column_access_deltas_json;
     }
 
     // Per-operator deltas: only emitted when the corresponding console flag is on. Walks

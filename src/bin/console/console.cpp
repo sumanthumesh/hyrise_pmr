@@ -2560,25 +2560,24 @@ int Console::_run_query_batch()
 
     if (Hyrise::get().track_access_delta())
     {
-        auto totals_before = std::unordered_map<std::string, uint64_t>{};
-        totals_before.reserve(access_counters_before.size());
-        for (const auto &entry : access_counters_before)
+        // access_delta is the sum over the five access types; access_delta_by_type splits it.
+        auto column_access_deltas_json = nlohmann::json::array();
+        for (const auto &delta : column_access_deltas(access_counters_before, collect_column_access_summary()))
         {
-            totals_before[entry.table_name + "." + entry.column_name] = entry.total_accesses;
-        }
-
-        auto column_access_deltas = nlohmann::json::array();
-        for (const auto &entry : collect_column_access_summary())
-        {
-            const auto before_it = totals_before.find(entry.table_name + "." + entry.column_name);
-            const auto before_value = before_it == totals_before.end() ? uint64_t{0} : before_it->second;
-            column_access_deltas.push_back({
-                {"table_name", entry.table_name},
-                {"column_name", entry.column_name},
-                {"access_delta", static_cast<int64_t>(entry.total_accesses) - static_cast<int64_t>(before_value)},
+            auto by_type = nlohmann::json::object();
+            for (const auto access_type : magic_enum::enum_values<SegmentAccessCounter::AccessType>())
+            {
+                by_type[SegmentAccessCounter::access_type_string_mapping.at(access_type)] =
+                    delta.delta_by_type[magic_enum::enum_index(access_type).value()];
+            }
+            column_access_deltas_json.push_back({
+                {"table_name", delta.table_name},
+                {"column_name", delta.column_name},
+                {"access_delta", delta.total_delta},
+                {"access_delta_by_type", by_type},
             });
         }
-        batch_exec_info["column_access_deltas"] = column_access_deltas;
+        batch_exec_info["column_access_deltas"] = column_access_deltas_json;
     }
 
     auto batch_exec_info_file =
