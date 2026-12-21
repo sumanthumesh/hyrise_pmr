@@ -41,7 +41,7 @@ def parse_args():
     run = parser.add_argument_group("run")
     run.add_argument("-t", "--table-loc", choices=["local", "remote"], required=True,
                      help="node all base-table columns are moved to")
-    run.add_argument("-e", "--execution-mode", choices=["local", "remote", "greedy"], required=True,
+    run.add_argument("-e", "--execution-loc", choices=["local", "remote", "greedy"], required=True,
                      help="execution memory strategy (setting mem_strategy)")
     run.add_argument("-s", "--sf", "--scaling-factor", dest="sf", type=float, default=10,
                      help="TPC-H scale factor for generate_tpch (default: %(default)g)")
@@ -53,6 +53,8 @@ def parse_args():
     run.add_argument("--track-peak", action="store_true",
                      help="record peak pool usage (setting track_peak on), e.g. for batch peaks in "
                           "batch_exec_info_<id>.json")
+    run.add_argument("--pool-size",type=float,required=True,help="Size of the pool we want to allocate")
+    run.add_argument("--mem-mode",choices=["bump","reuse"],required=True,help="Should we use the reusable pools that deallocate after each query or the large bump pools")
 
     batches = parser.add_argument_group("batches (same options and defaults as generate_mappings.py)")
     batches.add_argument("--queries", type=int_list, default=TPCH_QUERIES,
@@ -87,9 +89,9 @@ def main():
     root = os.path.abspath(args.hyrise_root)
     queries_dir = os.path.abspath(args.queries_dir or f"{root}/../tpch_queries")
     output_file = os.path.abspath(args.output_file)
-    mode = args.execution_mode.capitalize()  # Local, Remote, Greedy: the spelling setting mem_strategy expects
-    prefix = f"{args.table_loc}_{args.execution_mode}"
-    pool_bytes = int(args.sf * 2**30)
+    mode = args.execution_loc.capitalize()  # Local, Remote, Greedy: the spelling setting mem_strategy expects
+    prefix = f"{args.table_loc}_{args.execution_loc}"
+    pool_bytes = int(args.pool_size * 2**30)
     dam_sizes = [int(fraction * args.sf * 2**30) for fraction in args.dam_fractions]
 
     total = math.comb(len(args.queries), args.batch_size) if 1 <= args.batch_size <= len(args.queries) else 0
@@ -126,6 +128,11 @@ def main():
     )
     if args.track_peak:
         text += "setting track_peak on\n"
+        
+    if args.mem_mode == 'reuse':
+        text += "setting exec_memory_reuse on"
+    else:
+        text += "setting exec_memory_reuse off"
 
     for dam_size in dam_sizes:
         for batch in batches:
