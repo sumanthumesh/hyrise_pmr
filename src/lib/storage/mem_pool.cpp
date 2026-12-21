@@ -323,6 +323,16 @@ void NumaMonotonicResource::enable_reuse()
         const auto decay_error = mallctl(name.c_str(), nullptr, nullptr, &immediately, sizeof(immediately));
         Assertf(decay_error == 0, "Setting %s failed with error %d\n", name.c_str(), decay_error);
     }
+    // When no retained extent fits a request, jemalloc claims a new extent from the hooks, and by default each claim is
+    // one size class larger than the previous one, whatever the request (2 MiB, 2.5 MiB, ..., 5 GiB, 6 GiB, ...). At
+    // SF 10 that made late misses cost GiBs: a lock-step batch with a 235 MiB peak claimed 3 GiB, and the arena grew
+    // to 3x the bump pool size. With the limit at 2 MiB, a claim is the smallest size class that holds the request (at
+    // least 2 MiB); the rest of it is retained and reused. Claims are contiguous in the mapping, so jemalloc merges
+    // them like one large extent. HANDOFF §43.
+    const auto grow_limit_name = "arena." + std::to_string(arena) + ".retain_grow_limit";
+    auto grow_limit = size_t{2} << 20;
+    const auto grow_limit_error = mallctl(grow_limit_name.c_str(), nullptr, nullptr, &grow_limit, sizeof(grow_limit));
+    Assertf(grow_limit_error == 0, "Setting %s failed with error %d\n", grow_limit_name.c_str(), grow_limit_error);
     registry.hooks[arena] = std::move(hooks);
     _arena_index = arena;
 #else
