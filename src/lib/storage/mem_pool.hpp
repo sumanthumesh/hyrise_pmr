@@ -164,6 +164,7 @@ class alignas(64) NumaMonotonicResource : public std::pmr::memory_resource
         _allocated_bytes.store(0, std::memory_order_relaxed);
         _peak_allocated_bytes.store(0, std::memory_order_relaxed);
         _total_allocated_bytes.store(0, std::memory_order_relaxed);
+        _mapping_full_count.store(0, std::memory_order_relaxed);
     }
 
     int verify_numa_node() const
@@ -200,6 +201,7 @@ class alignas(64) NumaMonotonicResource : public std::pmr::memory_resource
         status.total_allocated_bytes = _total_allocated_bytes.load(std::memory_order_relaxed);
         status.numa_node = _numa_node;
         status.bump_ptr_loc = bump_ptr_offset();
+        status.mapping_full_count = _mapping_full_count.load(std::memory_order_relaxed);
         return status;
     }
     static bool track_peak;
@@ -245,12 +247,15 @@ class alignas(64) NumaMonotonicResource : public std::pmr::memory_resource
     char *_buffer{};
     char *_end{};
 
-    // Cache line 1: everything the workers write. Keeping all four on one line is deliberate: one shared line was
-    // faster than two in the HANDOFF §21 experiments. Only reset() writes them outside allocate/deallocate.
+    // Cache line 1: everything the workers write. Keeping the four hot fields on one line is deliberate: one shared
+    // line was faster than two in the HANDOFF §21 experiments. Only reset() writes them outside allocate/deallocate.
     alignas(64) std::atomic<char *> _next; // bump pointer; only moves forward
     std::atomic<size_t> _allocated_bytes{0};      // alloc minus dealloc — "live" bytes
     std::atomic<size_t> _peak_allocated_bytes{0}; // max value of _allocated_bytes since last reset_peak
     std::atomic<size_t> _total_allocated_bytes{0}; // cumulative alloc only — "ever allocated" bytes
+    // try_allocate calls the live limit allowed but the mapping could not serve. Written only on that path, so the
+    // line's hot traffic is unchanged.
+    std::atomic<size_t> _mapping_full_count{0};
 };
 
 // A field added to line 0 that does not fit pushes the atomics to the next line, and this fails.

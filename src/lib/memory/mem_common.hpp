@@ -20,6 +20,9 @@ struct MemResourceStatus
     size_t total_allocated_bytes{0};
     int numa_node{-1};
     size_t bump_ptr_loc{std::numeric_limits<size_t>::max()}; // Offset of bump pointer from pool start; max() means N/A
+    // NumaMonotonicResource: allocations refused by try_allocate because the mapping was used up although the live
+    // limit had room (under Greedy, they went to the remote pool instead). Not part of to_string().
+    size_t mapping_full_count{0};
 
     std::string to_string() const
     {

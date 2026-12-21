@@ -3,6 +3,7 @@
 #include <setjmp.h> // NOLINT(hicpp-deprecated-headers,modernize-deprecated-headers)
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -18,12 +19,14 @@
 #include <inttypes.h>
 #include <iomanip>
 #include <iostream>
+#include <latch>
 #include <malloc.h>
 #include <memory>
 #include <regex>
 #include <sstream>
 #include <set>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -55,7 +58,6 @@
 #include "optimizer/optimizer.hpp"
 #include "pagination.hpp"
 #include "scheduler/immediate_execution_scheduler.hpp"
-#include "scheduler/job_task.hpp"
 #include "scheduler/node_queue_scheduler.hpp"
 #include "sql/sql_pipeline.hpp"
 #include "sql/sql_pipeline_builder.hpp"
@@ -1427,6 +1429,25 @@ int Console::_change_runtime_setting(const std::string &input)
         return 0;
     }
 
+    if (property == "max_concurrency")
+    {
+        const auto is_digit = [](const char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; };
+        // At most 6 digits, so that std::stoull cannot overflow.
+        const auto is_number = !value.empty() && value.size() <= 6 && std::all_of(value.begin(), value.end(), is_digit);
+        if (!is_number)
+        {
+            out("Usage: max_concurrency N (N >= 1; 0 runs all queued queries at once). Current: " +
+                std::to_string(_max_concurrency) + "\n");
+            return value == property ? 0 : 1;
+        }
+        _max_concurrency = std::stoull(value);
+        out(_max_concurrency == 0
+                ? std::string{"Query batches run all queued queries at once\n"}
+                : "Query batches run at most " + std::to_string(_max_concurrency) +
+                      (_max_concurrency == 1 ? " query" : " queries") + " at a time\n");
+        return 0;
+    }
+
     if (property == "print_migration_stats")
     {
         if (value == "on")
@@ -2430,10 +2451,12 @@ int Console::_run_query_batch()
     // SQLPipelineStatement::get_result_table). Peaks are only tracked with `setting track_peak on`.
     auto total_allocated_before = std::unordered_map<size_t, size_t>{};
     auto allocated_before = std::unordered_map<size_t, size_t>{};
+    auto mapping_full_before = std::unordered_map<size_t, size_t>{};
     for (const auto &status : MemManager::get().all_pool_status())
     {
         total_allocated_before[status.resource_id] = status.total_allocated_bytes;
         allocated_before[status.resource_id] = status.allocated_bytes;
+        mapping_full_before[status.resource_id] = status.mapping_full_count;
         MemManager::get().get_pool(status.resource_id)->reset_peak();
     }
     auto access_counters_before = std::vector<ColumnAccessSummary>{};
@@ -2442,52 +2465,65 @@ int Console::_run_query_batch()
         access_counters_before = collect_column_access_summary();
     }
 
-    // One JobTask per query, as in BenchmarkRunner::_schedule_item_run. Each runs its query's pipeline on a worker; the
-    // pipeline schedules the query's operator tasks on the same scheduler, so all workers process operators of all
-    // queries interleaved.
+    // Client threads, not worker tasks. Each client takes the next query in queue order, runs it to completion and takes
+    // the next, so at most `client_count` queries run at a time and a finished query's slot is refilled right away. A
+    // client hands its query's operator tasks to the workers and blocks until they are done, as the console thread does
+    // for a single query. Running queries as worker tasks instead (as BenchmarkRunner::_schedule_item_run does) lets a
+    // worker that waits for its query's operators pick up another whole query from the queue (Worker::_wait_for_tasks):
+    // the first query then cannot finish before the second does, and its time includes the second query.
+    // Lock-step batches are the special case of one query per client (max_concurrency 0, or at least the queue size).
+    const auto client_count = _max_concurrency == 0 ? queries.size() : std::min(_max_concurrency, queries.size());
     auto errors = std::vector<std::string>(pipelines.size());
-    auto tasks = std::vector<std::shared_ptr<AbstractTask>>{};
-    tasks.reserve(pipelines.size());
-    for (auto query_index = size_t{0}; query_index < pipelines.size(); ++query_index)
+    auto client_of_query = std::vector<size_t>(pipelines.size());
+    auto next_query_index = std::atomic<size_t>{0};
+    auto start_signal = std::latch{1};
+    auto clients = std::vector<std::thread>{};
+    clients.reserve(client_count);
+    for (auto client_id = size_t{0}; client_id < client_count; ++client_id)
     {
-        auto &pipeline = *pipelines[query_index];
-        auto &error = errors[query_index];
-        tasks.emplace_back(std::make_shared<JobTask>(
-            [&pipeline, &error]()
+        clients.emplace_back(
+            [&, client_id]()
             {
-                // An exception escaping a task would terminate the process. Record it instead; any failure fails the
-                // batch once all queries have finished. (Exceptions thrown by operators are raised on the worker that
-                // executes the operator and still terminate the process, as in single-query mode.)
-                try
+                start_signal.wait();
+                while (true)
                 {
-                    const auto status = pipeline.get_result_tables().first;
-                    if (status != SQLPipelineStatus::Success)
+                    const auto query_index = next_query_index.fetch_add(1);
+                    if (query_index >= pipelines.size())
                     {
-                        error = "transaction was rolled back";
+                        return;
+                    }
+                    client_of_query[query_index] = client_id;
+                    // An exception escaping a thread would terminate the process. Record it instead; any failure fails
+                    // the batch once all queries have finished. (Exceptions thrown by operators are raised on the
+                    // worker that executes the operator and still terminate the process, as in single-query mode.)
+                    auto &error = errors[query_index];
+                    try
+                    {
+                        const auto status = pipelines[query_index]->get_result_tables().first;
+                        if (status != SQLPipelineStatus::Success)
+                        {
+                            error = "transaction was rolled back";
+                        }
+                    }
+                    catch (const std::exception &exception)
+                    {
+                        error = exception.what();
+                    }
+                    catch (...)
+                    {
+                        error = "unknown exception";
                     }
                 }
-                catch (const std::exception &exception)
-                {
-                    error = exception.what();
-                }
-                catch (...)
-                {
-                    error = "unknown exception";
-                }
-            },
-            SchedulePriority::High));
+            });
     }
 
-    // Scheduled one by one, not via schedule_and_wait_for_tasks(): that groups independent tasks into
-    // NodeQueueScheduler::NUM_GROUPS (10) sequential chains, so larger batches would not run fully concurrently. High
-    // priority makes workers pick up queued queries before operator tasks, so all queries start right away.
+    // The clients are created first and released together, so that thread creation is not part of the batch.
     batch_info->start = std::chrono::steady_clock::now();
-    for (const auto &task : tasks)
+    start_signal.count_down();
+    for (auto &client : clients)
     {
-        task->schedule();
+        client.join();
     }
-    // This thread is not a worker, so it blocks until every query has finished.
-    Hyrise::get().scheduler()->wait_for_tasks(tasks);
     const auto batch_end = std::chrono::steady_clock::now();
     const auto batch_duration = std::chrono::duration_cast<std::chrono::nanoseconds>(batch_end - batch_info->start);
 
@@ -2516,6 +2552,19 @@ int Console::_run_query_batch()
         const auto total_before = total_it == total_allocated_before.end() ? size_t{0} : total_it->second;
         const auto live_it = allocated_before.find(status_after.resource_id);
         const auto live_before = live_it == allocated_before.end() ? size_t{0} : live_it->second;
+        const auto full_it = mapping_full_before.find(status_after.resource_id);
+        const auto mapping_full_delta =
+            status_after.mapping_full_count - (full_it == mapping_full_before.end() ? size_t{0} : full_it->second);
+        if (mapping_full_delta > 0)
+        {
+            // Under Greedy, these allocations went to the remote pool although the local live limit had room: the
+            // pool's mapping, which never reuses freed memory, was used up. Batches longer than one query per client
+            // need a mapping that holds all of their allocations (see total_allocated_bytes_delta).
+            out(batch_tag + "Warning: pool " + std::to_string(status_after.resource_id) + " ran out of space " +
+                std::to_string(mapping_full_delta) +
+                " times although its live limit had room; those allocations went to the next pool. Make the pool "
+                "larger.\n");
+        }
         memory_deltas.push_back({
             {"resource_id", status_after.resource_id},
             {"numa_node", status_after.numa_node},
@@ -2524,6 +2573,7 @@ int Console::_run_query_batch()
             {"allocated_bytes", status_after.allocated_bytes},
             {"peak_mem_usage",
              static_cast<int64_t>(status_after.peak_allocated_bytes) - static_cast<int64_t>(live_before)},
+            {"mapping_full_count_delta", mapping_full_delta},
         });
     }
 
@@ -2539,6 +2589,7 @@ int Console::_run_query_batch()
         {
             queries_json.push_back({
                 {"queue_index", query_index},
+                {"client", client_of_query[query_index]},
                 {"query_id", statement_metrics->query_id ? nlohmann::json(*statement_metrics->query_id)
                                                          : nlohmann::json(nullptr)},
                 {"label", queries[query_index].label},
@@ -2553,6 +2604,8 @@ int Console::_run_query_batch()
     auto batch_exec_info = nlohmann::json{
         {"batch_id", batch_info->batch_id},
         {"query_count", queries.size()},
+        {"max_concurrency", _max_concurrency},
+        {"client_count", client_count},
         {"duration", batch_duration.count()},
         {"memory_deltas", memory_deltas},
         {"queries", queries_json},
@@ -2611,7 +2664,9 @@ int Console::_run_query_batch()
         out(batch_tag + "query " + std::to_string(query_index) + " (" + queries[query_index].script_file + "): " +
             std::to_string(row_count) + " rows, execution " + format_duration(execution_duration) + "\n");
     }
-    out(batch_tag + std::to_string(queries.size()) + " queries finished in " + format_duration(batch_duration) + "\n");
+    out(batch_tag + std::to_string(queries.size()) + " queries finished in " + format_duration(batch_duration) +
+        (client_count < queries.size() ? " (at most " + std::to_string(client_count) + " at a time)" : std::string{}) +
+        "\n");
 
     if (_reset_pipeline_after_exec)
     {

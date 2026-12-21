@@ -603,6 +603,7 @@ void *NumaMonotonicResource::try_allocate(std::size_t bytes, std::size_t alignme
     {
         // The budget allowed it, but the mapping is used up (freed memory is never reused). Give the reservation back.
         _allocated_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+        _mapping_full_count.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
     _total_allocated_bytes.fetch_add(bytes, std::memory_order_relaxed);

@@ -206,6 +206,9 @@ class Console : public Singleton<Console>
     // `hsh clear_pipeline` or the next batch.
     std::vector<std::unique_ptr<SQLPipeline>> _batch_pipelines;
     size_t _batch_counter{0};
+    // `setting max_concurrency N`: at most N queries of a batch run at a time; when one finishes, the next queued
+    // query starts. 0 runs all queued queries at once.
+    size_t _max_concurrency{0};
 };
 
 } // namespace hyrise
