@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -136,6 +137,15 @@ class MemManager : public MemoryResource, public Singleton<MemManager>
      */
     void set_numa_node_capacities(size_t local_capacity_bytes, size_t remote_capacity_bytes);
 
+    // `setting exec_memory_reuse`: switches the execution pools 2 and 3 (those that exist, and those added later)
+    // between bump allocation and reusing freed memory (NumaMonotonicResource::enable_reuse). Returns an error message,
+    // empty on success; a pool that still has live bytes cannot be switched, and then nothing is switched.
+    std::string set_exec_memory_reuse(bool reuse);
+    bool exec_memory_reuse() const
+    {
+        return _exec_memory_reuse;
+    }
+
     /**
      * Pick the memory_resource that should back "large, footprint-tracked" runtime execution
      * allocations — pos lists, reference segments, hash tables, sort buffers, etc. The choice
@@ -197,6 +207,9 @@ class MemManager : public MemoryResource, public Singleton<MemManager>
     // Sizes of local and remote memories
     size_t _local_mem_capacity_bytes{1ull*1024*1024*1024}; //1GB default local memory capacity
     size_t _remote_mem_capacity_bytes{1ull*1024*1024*1024}; //1GB default remote memory capacity
+
+    // Whether pools 2 and 3 reuse freed memory (set_exec_memory_reuse).
+    bool _exec_memory_reuse{false};
 
     // Resource handed out under the Greedy strategy. Allocated once and never replaced, so pointers to it held by
     // operators and containers stay valid.

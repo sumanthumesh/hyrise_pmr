@@ -9,6 +9,9 @@
 #include <cerrno>
 #include <stdexcept>
 #include <algorithm>
+#include <array>
+#include <limits>
+#include <string>
 #include <atomic>
 #include <cstring>
 #include <thread>
@@ -18,6 +21,10 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+#ifdef HYRISE_WITH_JEMALLOC
+#include <jemalloc/jemalloc.h>
+#endif
 
 using namespace hyrise;
 
@@ -81,6 +88,319 @@ void prefault_parallel(char *base, std::size_t bytes)
 
 bool NumaMonotonicResource::track_peak = false;
 thread_local bool NumaMonotonicResource::expect_exhaustion = false;
+
+#ifdef HYRISE_WITH_JEMALLOC
+namespace
+{
+// Memory reuse (NumaMonotonicResource::enable_reuse): one jemalloc arena per pool, whose extents come from the pool's
+// mapping. jemalloc passes &hooks back to every hook, which finds the pool from it.
+struct PoolExtentHooks
+{
+    extent_hooks_t hooks;
+    NumaMonotonicResource *pool;
+};
+
+void *extent_alloc_hook(extent_hooks_t *extent_hooks, void *new_addr, size_t size, size_t alignment, bool *zero,
+                        bool *commit, unsigned /*arena_index*/)
+{
+    // Extents are only carved from the unused tail of the mapping; growing an extent in place is not supported.
+    if (new_addr != nullptr)
+    {
+        return nullptr;
+    }
+    auto *pointer = reinterpret_cast<PoolExtentHooks *>(extent_hooks)->pool->claim_extent(size, alignment);
+    if (pointer && *zero)
+    {
+        // Fresh parts of the mapping are zero, but the pool may have been used before reuse was turned on.
+        std::memset(pointer, 0, size);
+    }
+    *commit = true;
+    return pointer;
+}
+
+// true opts out: jemalloc keeps the extent ("retained") and reuses it. The memory belongs to the mapping.
+bool extent_dalloc_hook(extent_hooks_t * /*hooks*/, void * /*addr*/, size_t /*size*/, bool /*committed*/,
+                        unsigned /*arena_index*/)
+{
+    return true;
+}
+
+void extent_destroy_hook(extent_hooks_t * /*hooks*/, void * /*addr*/, size_t /*size*/, bool /*committed*/,
+                         unsigned /*arena_index*/)
+{
+}
+
+// The mapping stays committed: commit succeeds (false), decommit opts out (true). No purge hooks: decay is off.
+bool extent_commit_hook(extent_hooks_t * /*hooks*/, void * /*addr*/, size_t /*size*/, size_t /*offset*/,
+                        size_t /*length*/, unsigned /*arena_index*/)
+{
+    return false;
+}
+
+bool extent_decommit_hook(extent_hooks_t * /*hooks*/, void * /*addr*/, size_t /*size*/, size_t /*offset*/,
+                          size_t /*length*/, unsigned /*arena_index*/)
+{
+    return true;
+}
+
+// All extents lie in one contiguous mapping, so any split or merge is fine (false = success).
+bool extent_split_hook(extent_hooks_t * /*hooks*/, void * /*addr*/, size_t /*size*/, size_t /*size_a*/,
+                       size_t /*size_b*/, bool /*committed*/, unsigned /*arena_index*/)
+{
+    return false;
+}
+
+bool extent_merge_hook(extent_hooks_t * /*hooks*/, void * /*addr_a*/, size_t /*size_a*/, void * /*addr_b*/,
+                       size_t /*size_b*/, bool /*committed*/, unsigned /*arena_index*/)
+{
+    return false;
+}
+
+// Explicit tcaches. A tcache caches one arena's memory and must not be used by two threads at once, so every thread
+// has one per arena. They are destroyed when the thread exits or when the arena is destroyed (jemalloc requires all
+// tcaches used with an arena to be flushed before). An arena's generation changes when it is destroyed, which tells
+// threads that their tcache for that index is gone (jemalloc reuses the indices of destroyed arenas).
+constexpr auto MAX_ARENAS = size_t{4096};
+constexpr auto NO_TCACHE = std::numeric_limits<unsigned>::max();
+
+struct ArenaRegistry
+{
+    std::mutex mutex;
+    std::array<std::atomic<uint32_t>, MAX_ARENAS> generations{};
+    // Per arena: the tcaches used with it, and its hooks, which must outlive it.
+    std::unordered_map<unsigned, std::vector<unsigned>> tcaches;
+    std::unordered_map<unsigned, std::unique_ptr<PoolExtentHooks>> hooks;
+};
+
+// Never destroyed: threads may exit, and give back their tcaches, after static destruction.
+ArenaRegistry &arena_registry()
+{
+    static auto *const registry = new ArenaRegistry{};
+    return *registry;
+}
+
+void destroy_tcache(unsigned tcache)
+{
+    mallctl("tcache.destroy", nullptr, nullptr, &tcache, sizeof(tcache));
+}
+
+struct ThreadTcaches
+{
+    struct Entry
+    {
+        unsigned arena;
+        uint32_t generation;
+        unsigned tcache;
+    };
+    std::vector<Entry> entries;
+
+    ThreadTcaches() = default;
+    ThreadTcaches(const ThreadTcaches &) = delete;
+    ThreadTcaches &operator=(const ThreadTcaches &) = delete;
+
+    ~ThreadTcaches()
+    {
+        auto &registry = arena_registry();
+        const auto lock = std::lock_guard<std::mutex>{registry.mutex};
+        for (const auto &entry : entries)
+        {
+            // A tcache of an older generation was destroyed with its arena.
+            if (entry.tcache == NO_TCACHE ||
+                registry.generations[entry.arena].load(std::memory_order_relaxed) != entry.generation)
+            {
+                continue;
+            }
+            auto &arena_tcaches = registry.tcaches[entry.arena];
+            arena_tcaches.erase(std::remove(arena_tcaches.begin(), arena_tcaches.end(), entry.tcache),
+                                arena_tcaches.end());
+            destroy_tcache(entry.tcache);
+        }
+    }
+};
+
+thread_local ThreadTcaches thread_tcaches;
+
+// mallocx/dallocx flags for `arena` with this thread's tcache for it (created on first use).
+int arena_flags(const unsigned arena)
+{
+    auto &registry = arena_registry();
+    const auto generation = registry.generations[arena].load(std::memory_order_acquire);
+    auto *entry = static_cast<ThreadTcaches::Entry *>(nullptr);
+    for (auto &candidate : thread_tcaches.entries)
+    {
+        if (candidate.arena == arena)
+        {
+            entry = &candidate;
+            break;
+        }
+    }
+    if (!entry || entry->generation != generation)
+    {
+        auto tcache = NO_TCACHE;
+        {
+            const auto lock = std::lock_guard<std::mutex>{registry.mutex};
+            auto size = sizeof(tcache);
+            if (mallctl("tcache.create", &tcache, &size, nullptr, 0) == 0)
+            {
+                registry.tcaches[arena].push_back(tcache);
+            }
+            else
+            {
+                // Out of tcache IDs: allocate without a tcache (slower, still correct).
+                tcache = NO_TCACHE;
+            }
+        }
+        if (entry)
+        {
+            *entry = {arena, generation, tcache};
+        }
+        else
+        {
+            entry = &thread_tcaches.entries.emplace_back(ThreadTcaches::Entry{arena, generation, tcache});
+        }
+    }
+    return MALLOCX_ARENA(arena) | (entry->tcache == NO_TCACHE ? MALLOCX_TCACHE_NONE : MALLOCX_TCACHE(entry->tcache));
+}
+} // namespace
+#endif
+
+void *NumaMonotonicResource::_arena_allocate(std::size_t bytes, std::size_t alignment)
+{
+#ifdef HYRISE_WITH_JEMALLOC
+    // mallocx does not take size 0.
+    return mallocx(std::max(bytes, std::size_t{1}), arena_flags(_arena_index) | MALLOCX_ALIGN(alignment));
+#else
+    Fail("Memory reuse needs jemalloc");
+#endif
+}
+
+void NumaMonotonicResource::_arena_deallocate(void *p)
+{
+#ifdef HYRISE_WITH_JEMALLOC
+    // jemalloc looks the size up itself; the caller's size only updates the live-byte count.
+    dallocx(p, arena_flags(_arena_index));
+#else
+    Fail("Memory reuse needs jemalloc");
+#endif
+}
+
+void NumaMonotonicResource::enable_reuse()
+{
+#ifdef HYRISE_WITH_JEMALLOC
+    if (_arena_index != 0)
+    {
+        return;
+    }
+    const auto live = _allocated_bytes.load(std::memory_order_acquire);
+    Assertf(live == 0, "enable_reuse called with %lu live bytes in the pool\n", live);
+    // Everything the bump pointer handed out is dead, so the arena starts at the beginning of the mapping. Creating
+    // the arena already claims memory for jemalloc's metadata.
+    _next.store(_buffer, std::memory_order_release);
+
+    auto hooks = std::make_unique<PoolExtentHooks>();
+    hooks->hooks = extent_hooks_t{extent_alloc_hook,  extent_dalloc_hook,   extent_destroy_hook,
+                                  extent_commit_hook, extent_decommit_hook, nullptr,
+                                  nullptr,            extent_split_hook,    extent_merge_hook};
+    hooks->pool = this;
+    auto *hooks_pointer = &hooks->hooks;
+
+    auto &registry = arena_registry();
+    const auto lock = std::lock_guard<std::mutex>{registry.mutex};
+    auto arena = unsigned{0};
+    auto arena_size = sizeof(arena);
+    const auto create_error = mallctl("arenas.create", &arena, &arena_size, &hooks_pointer, sizeof(hooks_pointer));
+    Assertf(create_error == 0, "arenas.create failed with error %d\n", create_error);
+    Assertf(arena > 0 && arena < MAX_ARENAS, "arenas.create returned arena %u, outside 1..%zu\n", arena, MAX_ARENAS - 1);
+    // Purge right away. With these hooks a purge gives nothing back to the OS (decommit opts out, no purge hooks), so
+    // the pages stay faulted in; it moves freed extents from the dirty set, where jemalloc merges small extents only
+    // when they are purged and picks best fit, to the retained set, which it merges immediately and reuses first fit.
+    // With purging off (-1), the footprint grew by ~380 MiB per pass of the 21 TPC-H queries at SF 1 and dirty
+    // memory was not reused; with 0 it stayed at 287 MiB (largest query peak 230 MiB). HANDOFF §42.
+    for (const auto *const decay : {"dirty_decay_ms", "muzzy_decay_ms"})
+    {
+        auto immediately = ssize_t{0};
+        const auto name = "arena." + std::to_string(arena) + "." + decay;
+        const auto decay_error = mallctl(name.c_str(), nullptr, nullptr, &immediately, sizeof(immediately));
+        Assertf(decay_error == 0, "Setting %s failed with error %d\n", name.c_str(), decay_error);
+    }
+    registry.hooks[arena] = std::move(hooks);
+    _arena_index = arena;
+#else
+    Fail("Memory reuse needs jemalloc (HYRISE_WITH_JEMALLOC)");
+#endif
+}
+
+std::string NumaMonotonicResource::arena_stats() const
+{
+#ifdef HYRISE_WITH_JEMALLOC
+    if (_arena_index == 0)
+    {
+        return {};
+    }
+    // Statistics are snapshots taken when the epoch advances.
+    auto epoch = uint64_t{1};
+    auto epoch_size = sizeof(epoch);
+    mallctl("epoch", &epoch, &epoch_size, &epoch, epoch_size);
+    const auto read = [&](const std::string &name)
+    {
+        auto value = size_t{0};
+        auto size = sizeof(value);
+        return mallctl(name.c_str(), &value, &size, nullptr, 0) == 0 ? value : size_t{0};
+    };
+    auto page = size_t{0};
+    auto page_size_size = sizeof(page);
+    mallctl("arenas.page", &page, &page_size_size, nullptr, 0);
+    const auto prefix = "stats.arenas." + std::to_string(_arena_index) + ".";
+    const auto mib = [](const size_t bytes) { return std::to_string(bytes >> 20) + " MiB"; };
+    return "arena " + std::to_string(_arena_index) + ": active " + mib(read(prefix + "pactive") * page) + ", dirty " +
+           mib(read(prefix + "pdirty") * page) + ", muzzy " + mib(read(prefix + "pmuzzy") * page) + ", retained " +
+           mib(read(prefix + "retained")) + ", mapped " + mib(read(prefix + "mapped")) + ", claimed from the pool " +
+           mib(bump_ptr_offset());
+#else
+    return {};
+#endif
+}
+
+void NumaMonotonicResource::disable_reuse()
+{
+    if (_arena_index == 0)
+    {
+        return;
+    }
+    const auto live = _allocated_bytes.load(std::memory_order_acquire);
+    Assertf(live == 0, "disable_reuse called with %lu live bytes in the pool\n", live);
+    _destroy_arena();
+    // The arena is gone, and with it every claim on the mapping.
+    _next.store(_buffer, std::memory_order_release);
+}
+
+void NumaMonotonicResource::_destroy_arena()
+{
+#ifdef HYRISE_WITH_JEMALLOC
+    if (_arena_index == 0)
+    {
+        return;
+    }
+    auto &registry = arena_registry();
+    const auto lock = std::lock_guard<std::mutex>{registry.mutex};
+    for (const auto tcache : registry.tcaches[_arena_index])
+    {
+        destroy_tcache(tcache);
+    }
+    registry.tcaches.erase(_arena_index);
+    registry.generations[_arena_index].fetch_add(1, std::memory_order_release);
+    // Also called from the destructor, so no Assert: report and go on.
+    const auto name = "arena." + std::to_string(_arena_index) + ".destroy";
+    const auto error = mallctl(name.c_str(), nullptr, nullptr, nullptr, 0);
+    if (error != 0)
+    {
+        std::cerr << name << " failed with error " << error << "\n";
+    }
+    // Only now: jemalloc calls the hooks while destroying the arena.
+    registry.hooks.erase(_arena_index);
+    _arena_index = 0;
+#endif
+}
 
 // Allocate raw memory on a given NUMA node.
 //
@@ -566,14 +886,16 @@ void NumaMonotonicResource::_update_peak(std::size_t live)
 
 void *NumaMonotonicResource::do_allocate(std::size_t bytes, std::size_t alignment)
 {
-    auto *aligned = _bump(bytes, alignment);
+    auto *aligned =
+        _arena_index != 0 ? static_cast<char *>(_arena_allocate(bytes, alignment)) : _bump(bytes, alignment);
     if (!aligned)
     {
         if (!expect_exhaustion)
         {
             std::cerr << "NumaMonotonicResource allocation failed: requested " << bytes << " bytes with alignment "
                       << alignment << ", but only " << (_end - _next.load(std::memory_order_relaxed))
-                      << " bytes remain in the pool of size " << _size << " on NUMA node " << _numa_node << "\n";
+                      << " bytes remain unclaimed in the pool of size " << _size << " on NUMA node " << _numa_node
+                      << (_arena_index != 0 ? " (reuse on: the arena found no free memory that fits)" : "") << "\n";
             std::cerr << print_backtrace() << std::endl;
         }
         throw std::bad_alloc{};
@@ -598,10 +920,12 @@ void *NumaMonotonicResource::try_allocate(std::size_t bytes, std::size_t alignme
     } while (!_allocated_bytes.compare_exchange_weak(live, live + bytes, std::memory_order_relaxed,
                                                      std::memory_order_relaxed));
 
-    auto *aligned = _bump(bytes, alignment);
+    auto *aligned =
+        _arena_index != 0 ? static_cast<char *>(_arena_allocate(bytes, alignment)) : _bump(bytes, alignment);
     if (!aligned)
     {
-        // The budget allowed it, but the mapping is used up (freed memory is never reused). Give the reservation back.
+        // The budget allowed it, but the mapping is used up (in bump mode, freed memory is never reused; with reuse
+        // on, the arena found no free memory that fits). Give the reservation back.
         _allocated_bytes.fetch_sub(bytes, std::memory_order_relaxed);
         _mapping_full_count.fetch_add(1, std::memory_order_relaxed);
         return nullptr;

@@ -60,10 +60,47 @@ size_t MemManager::add_pool(std::size_t size_bytes, int numa_node, size_t pool_i
     Assertf(cache_line_offset(numa_pool.get()) == 0, "Pool %lu object at %p is not cache-line aligned\n", pool_id,
             static_cast<void *>(numa_pool.get()));
 
+    if (_exec_memory_reuse && (pool_id == 2 || pool_id == 3))
+    {
+        numa_pool->enable_reuse();
+    }
+
     _pools[pool_id] = numa_pool;
     _pool_numa_nodes[pool_id] = numa_node;
 
     return pool_id; // Return the stable pool ID
+}
+
+std::string MemManager::set_exec_memory_reuse(const bool reuse)
+{
+    auto lock = std::lock_guard<std::mutex>{_pools_mutex};
+    for (const auto pool_id : {size_t{2}, size_t{3}})
+    {
+        const auto it = _pools.find(pool_id);
+        if (it != _pools.end() && it->second->reuses_memory() != reuse && it->second->allocated_bytes() != 0)
+        {
+            return "pool " + std::to_string(pool_id) + " has " + std::to_string(it->second->allocated_bytes()) +
+                   " live bytes (run hsh clear_plan_caches and hsh clear_pipeline first)";
+        }
+    }
+    for (const auto pool_id : {size_t{2}, size_t{3}})
+    {
+        const auto it = _pools.find(pool_id);
+        if (it == _pools.end())
+        {
+            continue;
+        }
+        if (reuse)
+        {
+            it->second->enable_reuse();
+        }
+        else
+        {
+            it->second->disable_reuse();
+        }
+    }
+    _exec_memory_reuse = reuse;
+    return {};
 }
 
 std::shared_ptr<NumaMonotonicResource> MemManager::get_pool(size_t pool_id) const

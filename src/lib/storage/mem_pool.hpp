@@ -51,7 +51,8 @@ struct PageMoveResult
 // atomic bump pointer via lock-free CAS, so multiple threads can allocate concurrently
 // without a mutex on the hot path. Monotonic semantics: do_deallocate decrements the
 // logical counter but never returns memory; pages return to the OS only when this
-// resource is destroyed.
+// resource is destroyed. With reuse on (enable_reuse), a jemalloc arena inside the mapping
+// serves the allocations instead and reuses freed memory.
 //
 // The `_serialize` constructor flag is retained for API compatibility but is now a
 // no-op label — all access is thread-safe by construction.
@@ -81,6 +82,7 @@ class alignas(64) NumaMonotonicResource : public std::pmr::memory_resource
 
     ~NumaMonotonicResource() override
     {
+        _destroy_arena();
         free_numa_allocation(_allocation);
     }
 
@@ -152,15 +154,41 @@ class alignas(64) NumaMonotonicResource : public std::pmr::memory_resource
 
     void reset_peak();
 
+    // Memory reuse (`setting exec_memory_reuse on`, used for the execution pools 2 and 3). Off (the default): bump
+    // allocation; freed memory comes back only with reset(). On: allocations are served by a jemalloc arena whose
+    // extents are carved from this pool's mapping with the bump pointer, so memory freed by finished operators and
+    // queries is reused right away, and the bump pointer marks the arena's footprint. Placement is unchanged (the
+    // mapping is bound to the pool's node), and so is the accounting (live, peak and total bytes, try_allocate's live
+    // limit). Each thread uses its own jemalloc tcache for the pool. Both switches require that nothing is live in the
+    // pool and that no other thread allocates from it meanwhile; turning reuse off destroys the arena and rewinds.
+    // enable_reuse fails in builds without jemalloc. Footprint and timing results: HANDOFF §42.
+    void enable_reuse();
+    void disable_reuse();
+    bool reuses_memory() const
+    {
+        return _arena_index != 0;
+    }
+    // jemalloc's statistics for the pool's arena (active, dirty, muzzy, retained and mapped bytes, plus what the arena
+    // claimed from the mapping), one line. Empty if reuse is off.
+    std::string arena_stats() const;
+    // For the arena's extent hooks only: claims `bytes` of the mapping, or returns nullptr if it is used up.
+    void *claim_extent(std::size_t bytes, std::size_t alignment)
+    {
+        return _bump(bytes, alignment);
+    }
 
     // Rewind the bump pointer to the start of the buffer, reusing the underlying pages.
     // MUST only be called when nothing still holds memory from this pool — otherwise the
     // next allocation hands back live addresses, causing silent memory corruption.
+    // With reuse on, only the counters are reset: the arena keeps the memory below the bump pointer and reuses it.
     void reset()
     {
         const auto live = _allocated_bytes.load(std::memory_order_acquire);
         Assertf(live == 0, "NumaMonotonicResource::reset called with %lu live bytes remaining\n", live);
-        _next.store(_buffer, std::memory_order_release);
+        if (_arena_index == 0)
+        {
+            _next.store(_buffer, std::memory_order_release);
+        }
         _allocated_bytes.store(0, std::memory_order_relaxed);
         _peak_allocated_bytes.store(0, std::memory_order_relaxed);
         _total_allocated_bytes.store(0, std::memory_order_relaxed);
@@ -213,11 +241,15 @@ class alignas(64) NumaMonotonicResource : public std::pmr::memory_resource
   protected:
     void *do_allocate(std::size_t bytes, std::size_t alignment) override;
 
-    void do_deallocate(void * /*p*/, std::size_t bytes, std::size_t /*alignment*/) override
+    void do_deallocate(void *p, std::size_t bytes, std::size_t /*alignment*/) override
     {
-        // Monotonic: the memory is not actually returned. We only decrement the logical
+        // Bump mode: the memory is not actually returned. We only decrement the logical
         // counter so allocated_bytes() reflects "still-live bytes" rather than
-        // "ever-allocated bytes".
+        // "ever-allocated bytes". With reuse on, the arena gets the memory back.
+        if (_arena_index != 0)
+        {
+            _arena_deallocate(p);
+        }
         _allocated_bytes.fetch_sub(bytes, std::memory_order_relaxed);
     }
 
@@ -231,6 +263,11 @@ class alignas(64) NumaMonotonicResource : public std::pmr::memory_resource
     char *_bump(std::size_t bytes, std::size_t alignment);
     // Raises the recorded peak to `live` if it is higher (only when track_peak is set).
     void _update_peak(std::size_t live);
+    // Reuse mode: allocate from / return to the arena (nullptr if the arena cannot get memory from the mapping).
+    void *_arena_allocate(std::size_t bytes, std::size_t alignment);
+    void _arena_deallocate(void *p);
+    // Destroys the arena (and the tcaches used with it) if reuse is on. Does not touch the bump pointer.
+    void _destroy_arena();
 
     // Cache line 0, together with the vtable pointer: written only by the constructor (and _numa_node by
     // move_pages_to_nodes), read on every allocation (_end), on every Greedy deallocation (_buffer, _end) and on every
@@ -244,6 +281,9 @@ class alignas(64) NumaMonotonicResource : public std::pmr::memory_resource
     bool _serialize{false};
     // Whether the mapping is on 2 MiB pages (2 MiB-aligned, a multiple of 2 MiB) or on 4 KiB pages.
     bool _huge_pages{false};
+    // jemalloc arena serving the allocations if reuse is on, 0 (never an arena created for a pool) if off. Written
+    // only by enable_reuse/disable_reuse, while nothing allocates from the pool.
+    unsigned _arena_index{0};
     char *_buffer{};
     char *_end{};
 

@@ -1429,6 +1429,25 @@ int Console::_change_runtime_setting(const std::string &input)
         return 0;
     }
 
+    if (property == "exec_memory_reuse")
+    {
+        if (value != "on" && value != "off")
+        {
+            out(std::string{"Usage: exec_memory_reuse (on|off). Current: "} +
+                (MemManager::get().exec_memory_reuse() ? "on" : "off") + "\n");
+            return value == property ? 0 : 1;
+        }
+        const auto error = MemManager::get().set_exec_memory_reuse(value == "on");
+        if (!error.empty())
+        {
+            out("Error: " + error + "\n");
+            return 1;
+        }
+        out(value == "on" ? "Execution pools 2 and 3 reuse freed memory (jemalloc arenas inside the pools)\n"
+                          : "Execution pools 2 and 3 use bump allocation\n");
+        return 0;
+    }
+
     if (property == "max_concurrency")
     {
         const auto is_digit = [](const char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; };
@@ -2049,6 +2068,14 @@ int Console::_hshell(const std::string &args)
         {
             std::cout << status.to_string() << "\n";
         }
+        for (const auto pool_id : {size_t{2}, size_t{3}})
+        {
+            if (MemManager::get().exists(pool_id) && MemManager::get().get_pool(pool_id)->reuses_memory())
+            {
+                std::cout << "Pool " << pool_id << " reuses memory, " << MemManager::get().get_pool(pool_id)->arena_stats()
+                          << "\n";
+            }
+        }
         auto &mem_manager_status = MemManager::get().aggregate_manager_status();
         for (const auto& status : mem_manager_status)
         {
@@ -2356,7 +2383,9 @@ int Console::_hshell(const std::string &args)
                 MemManager::get().get_pool(pool_id)->reset();
             }
         }
-        out("Reset execution pools (2, 3) bump pointers to start\n");
+        out(MemManager::get().exec_memory_reuse()
+                ? "Reset execution pools (2, 3) counters (reuse on: the arenas keep their memory)\n"
+                : "Reset execution pools (2, 3) bump pointers to start\n");
     }
     else
     {
@@ -2574,6 +2603,8 @@ int Console::_run_query_batch()
             {"peak_mem_usage",
              static_cast<int64_t>(status_after.peak_allocated_bytes) - static_cast<int64_t>(live_before)},
             {"mapping_full_count_delta", mapping_full_delta},
+            // Bump mode: how far the bump pointer got. Reuse on: the arena's footprint in the mapping.
+            {"mapping_used_bytes", status_after.bump_ptr_loc},
         });
     }
 
