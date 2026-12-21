@@ -125,14 +125,15 @@ def main():
         "hsh mem_usage\n"
         "setting workers 8\n"
         f"setting mem_strategy {mode}\n"
+        f"setting max_concurrency {args.batch_size}\n"
     )
     if args.track_peak:
         text += "setting track_peak on\n"
         
     if args.mem_mode == 'reuse':
-        text += "setting exec_memory_reuse on"
+        text += "setting exec_memory_reuse on\n"
     else:
-        text += "setting exec_memory_reuse off"
+        text += "setting exec_memory_reuse off\n"
 
     for dam_size in dam_sizes:
         for batch in batches:
