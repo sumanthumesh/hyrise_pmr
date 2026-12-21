@@ -23,7 +23,9 @@ if __name__ == "__main__":
     parser.add_argument("-H","--hotness-source", choices=["acctr", "pqp", "lqp"], required=True, help="Source of hotness data")
     parser.add_argument("-s","--scaling-factor", type=int, required=True, help="Scaling factor for the generate_tpch command")
     parser.add_argument("-n","--num-trials", required=True, help="Number of times to run each query or batch (for averaging)")
+    parser.add_argument("-p","--pool-size", required=True, type=float, help="Size of the execution pool in GiB")
     parser.add_argument("-o","--output-file", required=True, help="Path to the output sql file")
+    parser.add_argument("-m","--max-concurrency", required=True, type=int, help="Maximum number of concurrent queries")
     parser.add_argument("--track-peak", action="store_true", help="Record peak pool usage (setting track_peak on), e.g. for batch peaks in batch_exec_info_<id>.json")
 
     args = parser.parse_args()
@@ -41,14 +43,17 @@ if __name__ == "__main__":
         f"hsh mem_usage\n"
         f"script {HYRISE_ROOT}/myscripts/all_cols_to_remote.sql\n"
         f"hsh mem_usage\n"
-        f"hsh new_mem {int(scaling_factor*2**30)} 0 2 prefault\n"
-        f"hsh new_mem {int(scaling_factor*2**30)} 1 3 prefault\n"
+        f"hsh new_mem {int(args.pool_size*2**30)} 0 2 prefault\n"
+        f"hsh new_mem {int(args.pool_size*2**30)} 1 3 prefault\n"
         f"hsh mem_usage\n"
         f"setting workers 8\n"
         f"setting mem_strategy Greedy\n"
+        "setting exec_memory_reuse on\n"
+        f"setting max_concurrency {args.max_concurrency}\n"
     )
     if args.track_peak:
         final_script_text += "setting track_peak on\n"
+
 
     for migration_script in input_files:
         filename = os.path.basename(migration_script)

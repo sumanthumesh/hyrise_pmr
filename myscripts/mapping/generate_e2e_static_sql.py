@@ -165,6 +165,8 @@ def main():
         "hsh mem_usage\n"
         "setting workers 8\n"
         "setting mem_strategy Greedy\n"
+        f"setting max_concurrency {args.batch_size}\n"
+        "setting exec_memory_reuse on\n"
     )
     if args.track_peak:
         text += "setting track_peak on\n"
