@@ -73,7 +73,7 @@ def parse_args():
     run = parser.add_argument_group("run")
     run.add_argument("-t", "--table-loc", choices=["local", "remote"], required=True,
                      help="node all base-table columns are moved to")
-    run.add_argument("-e", "--execution-loc", choices=["local", "remote", "greedy"], required=True,
+    run.add_argument("-e", "--execution-loc", choices=["greedy"], required=True,
                      help="execution memory strategy (setting mem_strategy)")
     run.add_argument("-s", "--sf", "--scaling-factor", dest="sf", type=float, default=10,
                      help="TPC-H scale factor for generate_tpch (default: %(default)g)")
