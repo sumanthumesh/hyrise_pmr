@@ -181,6 +181,10 @@ class Console : public Singleton<Console>
     std::unique_ptr<SQLPipeline> _sql_pipeline;
     std::shared_ptr<TransactionContext> _explicitly_created_transaction_context;
 
+    // `setting pipe_reset on`. Single queries: the plan caches and the pipeline are cleared after the query. Query
+    // batches: queued queries are planned without the PQP cache, and each query's pipeline (its plan, operators, and
+    // result) is released as soon as the query finishes, so a long queue does not keep every finished query's memory
+    // live until the batch ends.
     bool _reset_pipeline_after_exec{false};
 
     struct QueuedMigration {

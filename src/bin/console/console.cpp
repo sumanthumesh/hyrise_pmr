@@ -478,19 +478,6 @@ int Console::_eval_sql(const std::string &sql)
     // Reset the operators global IDs to zero to avoid large numbers in the next visualization.
     AbstractOperator::global_operator_id = 0;
 
-    // Debug: check if the result table is still alive
-    if (table)
-    {
-        std::cout << "After reset, table use_count: " << table.use_count() << "\n";
-
-        // If use_count > 0, something else still owns it
-        if (table.use_count() > 1)
-        {
-            std::cout << "WARNING: Table still has " << (table.use_count() - 1)
-                      << " other owner(s) after pipeline reset!\n";
-        }
-    }
-
     return ReturnCode::Ok;
 }
 
@@ -2452,6 +2439,9 @@ int Console::_run_query_batch()
     batch_info->batch_id = _batch_counter++;
     const auto batch_tag = "[batch " + std::to_string(batch_info->batch_id) + "] ";
 
+    // With pipe_reset on, each query's pipeline is released as soon as the query finishes (see the client loop below).
+    const auto release_finished_pipelines = _reset_pipeline_after_exec;
+
     // Plan every query (parse -> LQP -> optimize -> PQP -> tasks) before any of them executes. Statement query IDs are
     // assigned here, in queue order. Batch pipelines always auto-commit; they are meant for read-only queries.
     auto pipelines = std::vector<std::unique_ptr<SQLPipeline>>{};
@@ -2463,6 +2453,13 @@ int Console::_run_query_batch()
         {
             auto builder = SQLPipelineBuilder{query.sql};
             builder.with_run_info(QueryRunInfo{query.label, query.script_file, batch_info});
+            if (release_finished_pipelines)
+            {
+                // The PQP cache stores the plan object that is then executed (later hits get deep copies), so the first
+                // instance of each query would keep its operators and result alive in the cache after its pipeline is
+                // released. The LQP cache holds no data and stays.
+                builder.with_pqp_cache(nullptr);
+            }
             auto pipeline = std::make_unique<SQLPipeline>(builder.create_pipeline());
             pipeline->get_tasks();
             pipelines.emplace_back(std::move(pipeline));
@@ -2504,6 +2501,14 @@ int Console::_run_query_batch()
     const auto client_count = _max_concurrency == 0 ? queries.size() : std::min(_max_concurrency, queries.size());
     auto errors = std::vector<std::string>(pipelines.size());
     auto client_of_query = std::vector<size_t>(pipelines.size());
+    // Recorded by the client when its query finishes, so that the pipeline can be released right away. The metrics are
+    // shared pointers and outlive the pipeline. With print on, the result tables are kept for printing after the batch
+    // (the rest of the pipeline is still released).
+    const auto keep_result_tables = Hyrise::get().print_out();
+    auto query_metrics =
+        std::vector<std::vector<std::shared_ptr<const SQLPipelineStatementMetrics>>>(pipelines.size());
+    auto row_counts = std::vector<uint64_t>(pipelines.size());
+    auto result_tables = std::vector<std::vector<std::shared_ptr<const Table>>>(pipelines.size());
     auto next_query_index = std::atomic<size_t>{0};
     auto start_signal = std::latch{1};
     auto clients = std::vector<std::thread>{};
@@ -2528,10 +2533,33 @@ int Console::_run_query_batch()
                     auto &error = errors[query_index];
                     try
                     {
-                        const auto status = pipelines[query_index]->get_result_tables().first;
+                        auto &pipeline = pipelines[query_index];
+                        const auto [status, tables] = pipeline->get_result_tables();
                         if (status != SQLPipelineStatus::Success)
                         {
                             error = "transaction was rolled back";
+                        }
+                        else
+                        {
+                            // Each client touches only its own query's slots, so no synchronization is needed.
+                            for (const auto &table : tables)
+                            {
+                                if (table)
+                                {
+                                    row_counts[query_index] += table->row_count();
+                                }
+                            }
+                            if (keep_result_tables)
+                            {
+                                result_tables[query_index] = tables;
+                            }
+                            query_metrics[query_index] = pipeline->metrics().statement_metrics;
+                            if (release_finished_pipelines)
+                            {
+                                // Frees the query's operators and result into the pools now, not when the batch ends.
+                                // A failed query's pipeline is kept for the failure path below.
+                                pipeline.reset();
+                            }
                         }
                     }
                     catch (const std::exception &exception)
@@ -2616,7 +2644,7 @@ int Console::_run_query_batch()
     auto queries_json = nlohmann::json::array();
     for (auto query_index = size_t{0}; query_index < pipelines.size(); ++query_index)
     {
-        for (const auto &statement_metrics : pipelines[query_index]->metrics().statement_metrics)
+        for (const auto &statement_metrics : query_metrics[query_index])
         {
             queries_json.push_back({
                 {"queue_index", query_index},
@@ -2669,32 +2697,25 @@ int Console::_run_query_batch()
     batch_exec_info_file << batch_exec_info.dump(2) << "\n";
     batch_exec_info_file.close();
 
-    // Results, in queue order.
+    // Results, in queue order, from what the clients recorded (with pipe_reset on, the pipelines are gone by now).
     for (auto query_index = size_t{0}; query_index < pipelines.size(); ++query_index)
     {
-        auto &pipeline = *pipelines[query_index];
-        const auto &tables = pipeline.get_result_tables().second;
-        auto row_count = uint64_t{0};
-        for (const auto &table : tables)
+        for (const auto &table : result_tables[query_index])
         {
-            if (!table)
-            {
-                continue;
-            }
-            row_count += table->row_count();
-            if (Hyrise::get().print_out())
+            if (table)
             {
                 out(table);
             }
         }
         auto execution_duration = std::chrono::nanoseconds{0};
-        for (const auto &statement_metrics : pipeline.metrics().statement_metrics)
+        for (const auto &statement_metrics : query_metrics[query_index])
         {
             execution_duration += statement_metrics->plan_execution_duration;
         }
         out(batch_tag + "query " + std::to_string(query_index) + " (" + queries[query_index].script_file + "): " +
-            std::to_string(row_count) + " rows, execution " + format_duration(execution_duration) + "\n");
+            std::to_string(row_counts[query_index]) + " rows, execution " + format_duration(execution_duration) + "\n");
     }
+    result_tables.clear();
     out(batch_tag + std::to_string(queries.size()) + " queries finished in " + format_duration(batch_duration) +
         (client_count < queries.size() ? " (at most " + std::to_string(client_count) + " at a time)" : std::string{}) +
         "\n");
